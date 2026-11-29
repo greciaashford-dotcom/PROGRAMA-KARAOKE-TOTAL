@@ -72,9 +72,11 @@ export async function scanAuthorizedFolder(
   onProgress?: ScanProgressCallback,
   signal?: AbortSignal,
   concurrency: number = DEFAULT_SCAN_CONCURRENCY,
-): Promise<{ items: ScannedMediaItem[]; cancelled: boolean }> {
+  knownAssets?: Map<string, { sizeBytes: number; modifiedAt: string; status: string }>,
+): Promise<{ items: ScannedMediaItem[]; seenRelativePaths: Set<string>; cancelled: boolean }> {
   const discoveredPaths: string[] = [];
   const items: ScannedMediaItem[] = [];
+  const seenRelativePaths = new Set<string>();
   let processed = 0;
   let errors = 0;
 
@@ -89,7 +91,7 @@ export async function scanAuthorizedFolder(
           errors,
           status: 'CANCELLED',
         });
-        return { items, cancelled: true };
+        return { items, seenRelativePaths, cancelled: true };
       }
 
       discoveredPaths.push(filePath);
@@ -136,6 +138,21 @@ export async function scanAuthorizedFolder(
       try {
         const stats = await fs.stat(filePath);
         const relativePath = getSafeRelativePath(rootPath, filePath);
+        seenRelativePaths.add(relativePath);
+        const modifiedIso = new Date(stats.mtimeMs).toISOString();
+
+        // Si ya está indexado como AVAILABLE con el mismo tamaño y fecha de modificación, omitir ffprobe
+        const existing = knownAssets?.get(relativePath);
+        if (
+          existing &&
+          existing.status === 'AVAILABLE' &&
+          existing.sizeBytes === stats.size &&
+          existing.modifiedAt === modifiedIso
+        ) {
+          processed++;
+          continue;
+        }
+
         const filename = path.basename(filePath);
         const extension = path.extname(filePath).toLowerCase();
 
@@ -160,7 +177,7 @@ export async function scanAuthorizedFolder(
           filename,
           extension,
           sizeBytes: stats.size,
-          modifiedAt: new Date(stats.mtimeMs).toISOString(),
+          modifiedAt: modifiedIso,
           fingerprint,
           technical,
           title: parsed.title,
@@ -198,5 +215,5 @@ export async function scanAuthorizedFolder(
     status: cancelled ? 'CANCELLED' : 'COMPLETED',
   });
 
-  return { items, cancelled };
+  return { items, seenRelativePaths, cancelled };
 }

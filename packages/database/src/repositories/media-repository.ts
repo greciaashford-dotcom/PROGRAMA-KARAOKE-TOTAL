@@ -126,6 +126,31 @@ export class MediaRepository {
     };
   }
 
+  public getExistingAssetsMapForFolder(
+    folderId: string,
+  ): Map<string, { sizeBytes: number; modifiedAt: string; status: MediaStatus }> {
+    const rows = this.db
+      .select({
+        relativePath: mediaAssetsTable.relativePath,
+        sizeBytes: mediaAssetsTable.sizeBytes,
+        modifiedAt: mediaAssetsTable.modifiedAt,
+        status: mediaAssetsTable.status,
+      })
+      .from(mediaAssetsTable)
+      .where(eq(mediaAssetsTable.folderId, folderId))
+      .all();
+
+    const map = new Map<string, { sizeBytes: number; modifiedAt: string; status: MediaStatus }>();
+    for (const r of rows) {
+      map.set(r.relativePath, {
+        sizeBytes: r.sizeBytes,
+        modifiedAt: r.modifiedAt,
+        status: r.status as MediaStatus,
+      });
+    }
+    return map;
+  }
+
   public updateFolderScanStatus(
     folderId: string,
     status: ScanStatus,

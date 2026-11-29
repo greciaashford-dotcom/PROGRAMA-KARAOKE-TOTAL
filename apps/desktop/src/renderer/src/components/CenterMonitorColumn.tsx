@@ -380,14 +380,17 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
             <video
               ref={videoRef}
               crossOrigin="anonymous"
+              preload="auto"
               src={preparedTrack.mediaUrl}
               playsInline
               onTimeUpdate={() => {
                 if (!videoRef.current || isSeeking) return;
                 const ms = Math.round(videoRef.current.currentTime * 1000);
-                setCurrentTimeMs(ms);
-                // Latido cada 250ms para mantener la Pantalla Pública sincronizada al milisegundo
-                if (Math.abs(ms - lastReportedTimeRef.current) >= 250) {
+                // Actualizar UI solo cuando cambia el segundo visible para cero sobrecarga de re-render en vídeo
+                setCurrentTimeMs((prev) =>
+                  Math.floor(prev / 1000) !== Math.floor(ms / 1000) ? ms : prev,
+                );
+                if (Math.abs(ms - lastReportedTimeRef.current) >= 1000) {
                   lastReportedTimeRef.current = ms;
                   window.karaokeAPI?.updatePlayerProgress(ms, durationMs).catch(() => {});
                 }

@@ -37,7 +37,13 @@ export function registerAllIpcHandlers(repos: IpcRepositories): void {
   registerVolumesHandlers(repos.volumesStore, repos.getOperatorWindow, repos.getAllWindows);
   registerSessionHandlers(repos.sessionRepo);
   registerLibraryHandlers(repos.mediaRepo, repos.watcher, repos.getOperatorWindow);
-  registerQueueHandlers(repos.queueRepo, repos.singerRepo, repos.sessionRepo, repos.getAllWindows);
+  registerQueueHandlers(
+    repos.queueRepo,
+    repos.singerRepo,
+    repos.sessionRepo,
+    repos.mediaRepo,
+    repos.getAllWindows,
+  );
   registerPlayerHandlers(repos.playbackRepo, repos.queueRepo, repos.mediaRepo, repos.getAllWindows);
   registerDisplayHandlers(
     repos.settingsRepo,

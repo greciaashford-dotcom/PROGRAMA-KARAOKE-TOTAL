@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { MediaRepository } from '@karaoke/database';
 import { assertSafePath, PathSecurityError } from '@karaoke/media-indexer';
 import { parseByteRange, getMimeType } from '@karaoke/media-engine';
-import { ensurePlayableFile } from './transcoder.js';
+import { resolvePlayableSource } from './transcoder.js';
 import { VolumesStore } from '../storage/volumes-store.js';
 
 const IMAGE_MIME_MAP: Record<string, string> = {
@@ -16,14 +16,13 @@ const IMAGE_MIME_MAP: Record<string, string> = {
   '.bmp': 'image/bmp',
 };
 
-// Tamaño de lectura por ciclo pull() dentro del ReadableStream nativo (256 KB)
-// Entrega el 100% del rango solicitado (byteRange.start..byteRange.end) sin truncar jamás la canción.
 const STREAM_PULL_CHUNK_BYTES = 256 * 1024;
 
 /**
  * Registra el controlador de protocolo personalizado 'karaoke-media://'.
- * - karaoke-media://asset/<assetId> -> streaming completo HTTP 206 Partial Content mediante Web ReadableStream pull-based
- * - karaoke-media://background -> imagen de fondo personalizada para la Pantalla Pública
+ * - Archivos nativos (.mp4 H.264, .mkv, .mp3) y transcodificados cacheados (_v2.mp4): HTTP 206 Partial Content con soporte completo de rangos.
+ * - Archivos en proceso de transcodificación (.divx, .avi, .dat, mpeg4): streaming progresivo fMP4 inmediato (<1.5s) sin bloqueo ni timeout.
+ * - karaoke-media://background -> imagen de fondo personalizada para la Pantalla Pública.
  */
 export function registerMediaProtocol(
   mediaRepo: MediaRepository,
@@ -84,27 +83,117 @@ export function registerMediaProtocol(
         return new Response('Archivo no encontrado físicamente en disco', { status: 404 });
       }
 
-      // Transcodificación / remux al vuelo para .dat (VCD/MPEG-1), .avi, .mpg, .cdg o códecs heredados
-      let playablePath = safePath;
-      let mimeType = getMimeType(safePath);
-
+      let resolved;
       try {
-        const resolved = await ensurePlayableFile(
+        resolved = await resolvePlayableSource(
           safePath,
           asset.fingerprint,
           asset.extension,
           asset.videoCodec,
         );
-        playablePath = resolved.path;
-        if (resolved.mimeType) {
-          mimeType = resolved.mimeType;
-        }
       } catch (transcodeErr) {
         console.error('[Transcoder] Error convirtiendo archivo para reproducción:', transcodeErr);
         return new Response('Error al convertir archivo multimedia para reproducción', {
           status: 500,
         });
       }
+
+      // MODO 1: Streaming progresivo fMP4 en vivo mientras FFmpeg escribe a disco (arranque en ~1.5s para .divx/.avi/.dat no cacheados)
+      if (resolved.kind === 'progressive') {
+        const { tmpPath, job, mimeType } = resolved;
+        job.acquireReader();
+        const fh = await fsp.open(tmpPath, 'r');
+        let currentPos = 0;
+        let closed = false;
+
+        const cleanupReader = async () => {
+          if (!closed) {
+            closed = true;
+            try {
+              await fh.close();
+            } catch {
+              // Ignorar
+            }
+            job.releaseReader();
+          }
+        };
+
+        if (request.signal) {
+          request.signal.addEventListener(
+            'abort',
+            () => {
+              cleanupReader().catch(() => {});
+            },
+            { once: true },
+          );
+        }
+
+        const progressiveStream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            while (!closed) {
+              try {
+                const st = await fh.stat();
+                const available = st.size - currentPos;
+
+                if (available > 0) {
+                  const toRead = Math.min(STREAM_PULL_CHUNK_BYTES, available);
+                  const buf = Buffer.allocUnsafe(toRead);
+                  const { bytesRead } = await fh.read(buf, 0, toRead, currentPos);
+                  if (bytesRead > 0) {
+                    currentPos += bytesRead;
+                    controller.enqueue(new Uint8Array(buf.buffer, buf.byteOffset, bytesRead));
+                    return;
+                  }
+                }
+
+                if (job.done) {
+                  await cleanupReader();
+                  if (job.error) {
+                    try {
+                      controller.error(job.error);
+                    } catch {
+                      // Ignorar
+                    }
+                  } else {
+                    try {
+                      controller.close();
+                    } catch {
+                      // Ignorar
+                    }
+                  }
+                  return;
+                }
+
+                await job.waitForDataOrEnd(100);
+              } catch (err) {
+                await cleanupReader();
+                try {
+                  controller.error(err);
+                } catch {
+                  // Ignorar
+                }
+                return;
+              }
+            }
+          },
+          async cancel() {
+            await cleanupReader();
+          },
+        });
+
+        return new Response(progressiveStream, {
+          status: 200,
+          headers: {
+            'Content-Type': mimeType || 'video/mp4',
+            'Cache-Control': 'no-cache',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      }
+
+      // MODO 2: Archivo completo en disco (.mp4 original o _v2.mp4 cacheado) -> HTTP 206 Partial Content con seek instantáneo
+      const playablePath = resolved.path;
+      const mimeType = resolved.mimeType || getMimeType(safePath);
 
       const stat = await fsp.stat(playablePath);
       const fileSize = stat.size;

@@ -109,65 +109,70 @@ async function indexAmbientMp3DirectoryImmediate(
   return batchInputs.length;
 }
 
-export function registerLibraryHandlers(
+export function syncFolderIncremental(
   mediaRepo: MediaRepository,
-  watcher: MediaFolderWatcher,
-  getWindow: () => BrowserWindow | null,
-): void {
-  const activeScans = new Map<string, AbortController>();
+  folderId: string,
+  sendScanProgress: (progress: unknown) => void,
+  activeScans: Map<string, AbortController>,
+): boolean {
+  const folder = mediaRepo.getFolderById(folderId);
+  if (!folder || !folder.enabled) return false;
+  if (!fs.existsSync(folder.absolutePath)) return false;
 
-  const sendScanProgress = (progress: unknown) => {
-    const win = getWindow();
-    if (win && !win.isDestroyed()) {
-      win.webContents.send(IPC_CHANNELS.EVENT_SCAN_PROGRESS, progress);
-    }
-  };
+  if (folder.category === 'AMBIENT') {
+    indexAmbientMp3DirectoryImmediate(mediaRepo, folder.id, folder.absolutePath)
+      .then((count) => {
+        sendScanProgress({
+          folderId: folder.id,
+          discovered: count,
+          processed: count,
+          errors: 0,
+          status: 'COMPLETED',
+        });
+      })
+      .catch(() => {});
+    return true;
+  }
 
-  const triggerFolderScan = (folderId: string): boolean => {
-    const folder = mediaRepo.getFolderById(folderId);
-    if (!folder || !folder.enabled) return false;
+  if (activeScans.has(folderId)) {
+    activeScans.get(folderId)?.abort();
+  }
 
-    if (activeScans.has(folderId)) {
-      activeScans.get(folderId)?.abort();
-    }
+  const abortController = new AbortController();
+  activeScans.set(folderId, abortController);
 
-    const abortController = new AbortController();
-    activeScans.set(folderId, abortController);
+  const startTime = new Date().toISOString();
+  mediaRepo.updateFolderScanStatus(folderId, 'SCANNING', startTime, null);
+  const knownAssets = mediaRepo.getExistingAssetsMapForFolder(folderId);
 
-    const startTime = new Date().toISOString();
-    mediaRepo.updateFolderScanStatus(folderId, 'SCANNING', startTime, null);
+  scanAuthorizedFolder(
+    folderId,
+    folder.absolutePath,
+    (progress) => {
+      if (progress.status !== 'COMPLETED') {
+        sendScanProgress(progress);
+      }
+    },
+    abortController.signal,
+    undefined,
+    knownAssets,
+  )
+    .then(({ items, seenRelativePaths, cancelled }) => {
+      activeScans.delete(folderId);
+      const endTime = new Date().toISOString();
 
-    scanAuthorizedFolder(
-      folderId,
-      folder.absolutePath,
-      (progress) => {
-        // No emitir COMPLETED prematuramente antes de que syncScannedBatch escriba en SQLite
-        if (progress.status !== 'COMPLETED') {
-          sendScanProgress(progress);
-        }
-      },
-      abortController.signal,
-    )
-      .then(({ items, cancelled }) => {
-        activeScans.delete(folderId);
-        const endTime = new Date().toISOString();
-
-        if (cancelled) {
-          mediaRepo.updateFolderScanStatus(folderId, 'CANCELLED', startTime, endTime);
-          sendScanProgress({
-            folderId,
-            discovered: items.length,
-            processed: items.length,
-            errors: 0,
-            status: 'CANCELLED',
-          });
-        } else {
-          const filteredItems =
-            folder.category === 'AMBIENT'
-              ? items.filter((i) => i.extension.toLowerCase() === '.mp3')
-              : items;
-
-          const batchInputs = filteredItems.map((i) => ({
+      if (cancelled) {
+        mediaRepo.updateFolderScanStatus(folderId, 'CANCELLED', startTime, endTime);
+        sendScanProgress({
+          folderId,
+          discovered: seenRelativePaths.size,
+          processed: items.length,
+          errors: 0,
+          status: 'CANCELLED',
+        });
+      } else {
+        if (items.length > 0) {
+          const batchInputs = items.map((i) => ({
             relativePath: i.relativePath,
             filename: i.filename,
             extension: i.extension,
@@ -188,36 +193,58 @@ export function registerLibraryHandlers(
           }));
 
           mediaRepo.syncScannedBatch(folderId, batchInputs);
-
-          const seenPaths = new Set(filteredItems.map((i) => i.relativePath));
-          mediaRepo.reconcileMissingAssets(folderId, seenPaths);
-
-          mediaRepo.updateFolderScanStatus(folderId, 'COMPLETED', startTime, endTime);
-
-          // Ahora SÍ emitir COMPLETED con los registros ya guardados en SQLite
-          sendScanProgress({
-            folderId,
-            discovered: filteredItems.length,
-            processed: filteredItems.length,
-            errors: 0,
-            status: 'COMPLETED',
-          });
         }
-      })
-      .catch((scanErr) => {
-        activeScans.delete(folderId);
-        console.error(`Fallo en escaneo de carpeta ${folderId}:`, scanErr);
-        mediaRepo.updateFolderScanStatus(folderId, 'FAILED', startTime, new Date().toISOString());
+
+        mediaRepo.reconcileMissingAssets(folderId, seenPathsFromSet(seenRelativePaths));
+        mediaRepo.updateFolderScanStatus(folderId, 'COMPLETED', startTime, endTime);
+
         sendScanProgress({
           folderId,
-          discovered: 0,
-          processed: 0,
-          errors: 1,
-          status: 'FAILED',
+          discovered: seenRelativePaths.size,
+          processed: seenRelativePaths.size,
+          errors: 0,
+          status: 'COMPLETED',
         });
+      }
+    })
+    .catch((scanErr) => {
+      activeScans.delete(folderId);
+      console.error(`Fallo en escaneo de carpeta ${folderId}:`, scanErr);
+      mediaRepo.updateFolderScanStatus(folderId, 'FAILED', startTime, new Date().toISOString());
+      sendScanProgress({
+        folderId,
+        discovered: 0,
+        processed: 0,
+        errors: 1,
+        status: 'FAILED',
       });
+    });
 
-    return true;
+  return true;
+}
+
+function seenPathsFromSet(set: Set<string>): Set<string> {
+  return set;
+}
+
+const globalActiveScans = new Map<string, AbortController>();
+
+export function registerLibraryHandlers(
+  mediaRepo: MediaRepository,
+  watcher: MediaFolderWatcher,
+  getWindow: () => BrowserWindow | null,
+): void {
+  const activeScans = globalActiveScans;
+
+  const sendScanProgress = (progress: unknown) => {
+    const win = getWindow();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send(IPC_CHANNELS.EVENT_SCAN_PROGRESS, progress);
+    }
+  };
+
+  const triggerFolderScan = (folderId: string): boolean => {
+    return syncFolderIncremental(mediaRepo, folderId, sendScanProgress, activeScans);
   };
 
   // 1. Selector de carpeta nativo para Catálogo Karaoke

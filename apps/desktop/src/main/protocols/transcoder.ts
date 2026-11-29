@@ -21,7 +21,25 @@ const TRANSCODE_VIDEO_CODECS = new Set([
 ]);
 
 const TRANSCODE_CACHE_VERSION = 'v2';
+const INITIAL_READY_BYTES = 128 * 1024; // 128 KB (~1.5s) para arranque instantáneo fMP4
 let legacyCachePurged = false;
+
+export interface ProgressiveTranscodeJob {
+  tmpPath: string;
+  targetMp4: string;
+  done: boolean;
+  error: Error | null;
+  acquireReader: () => void;
+  releaseReader: () => void;
+  waitForDataOrEnd: (timeoutMs?: number) => Promise<void>;
+  completionPromise: Promise<string>;
+}
+
+export type PlayableSourceResult =
+  | { kind: 'file'; path: string; mimeType: string }
+  | { kind: 'progressive'; tmpPath: string; job: ProgressiveTranscodeJob; mimeType: string };
+
+const activeJobs = new Map<string, ProgressiveTranscodeJob>();
 
 function purgeLegacyCacheFiles(cacheDir: string): void {
   if (legacyCachePurged) return;
@@ -30,15 +48,12 @@ function purgeLegacyCacheFiles(cacheDir: string): void {
     if (!fs.existsSync(cacheDir)) return;
     const entries = fs.readdirSync(cacheDir);
     for (const name of entries) {
-      if (
-        name.endsWith('.mp4') &&
-        !name.endsWith(`_${TRANSCODE_CACHE_VERSION}.mp4`) &&
-        !name.endsWith('.tmp.mp4')
-      ) {
+      const isCurrentCache = name.endsWith(`_${TRANSCODE_CACHE_VERSION}.mp4`);
+      if (name.endsWith('.mp4') && !isCurrentCache) {
         try {
           fs.unlinkSync(path.join(cacheDir, name));
         } catch {
-          // Ignorar si algún archivo está bloqueado temporalmente
+          // Ignorar si algún archivo temporal sigue abierto
         }
       }
     }
@@ -46,8 +61,6 @@ function purgeLegacyCacheFiles(cacheDir: string): void {
     // Ignorar error de lectura de directorio
   }
 }
-
-const activeJobs = new Map<string, Promise<string>>();
 
 function resolveFfmpegPath(): string {
   try {
@@ -68,10 +81,183 @@ export function needsTranscoding(extension: string, videoCodec?: string | null):
   return false;
 }
 
+function getCachePaths(fingerprint: string): { cacheDir: string; safeFp: string; targetMp4: string } {
+  const cacheDir = path.join(app.getPath('userData'), 'transcode-cache');
+  if (!fs.existsSync(cacheDir)) {
+    fs.mkdirSync(cacheDir, { recursive: true });
+  }
+  purgeLegacyCacheFiles(cacheDir);
+  const safeFp = (fingerprint || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
+  const targetMp4 = path.join(cacheDir, `${safeFp}_${TRANSCODE_CACHE_VERSION}.mp4`);
+  return { cacheDir, safeFp, targetMp4 };
+}
+
+function isValidCachedMp4(filePath: string): boolean {
+  if (!fs.existsSync(filePath)) return false;
+  try {
+    const stat = fs.statSync(filePath);
+    return stat.size > 4096;
+  } catch {
+    return false;
+  }
+}
+
+function startOrGetTranscodeJob(
+  safePath: string,
+  safeFp: string,
+  targetMp4: string,
+  extension: string,
+): ProgressiveTranscodeJob {
+  const existing = activeJobs.get(safeFp);
+  if (existing) return existing;
+
+  const tmpPath = `${targetMp4}.stream.tmp.mp4`;
+  cleanupTmp(tmpPath);
+
+  let readers = 0;
+  const waiters = new Set<() => void>();
+
+  const notifyWaiters = () => {
+    for (const w of waiters) {
+      w();
+    }
+    waiters.clear();
+  };
+
+  const tryCleanupTmp = () => {
+    if (job.done && readers <= 0) {
+      cleanupTmp(tmpPath);
+    }
+  };
+
+  const job: ProgressiveTranscodeJob = {
+    tmpPath,
+    targetMp4,
+    done: false,
+    error: null,
+    acquireReader() {
+      readers += 1;
+    },
+    releaseReader() {
+      readers = Math.max(0, readers - 1);
+      tryCleanupTmp();
+    },
+    waitForDataOrEnd(timeoutMs = 120) {
+      if (job.done) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          waiters.delete(onWake);
+          resolve();
+        }, timeoutMs);
+        const onWake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        waiters.add(onWake);
+      });
+    },
+    completionPromise: Promise.resolve(targetMp4),
+  };
+
+  job.completionPromise = runFfmpegProgressiveTranscode(
+    safePath,
+    tmpPath,
+    targetMp4,
+    extension.toLowerCase(),
+  )
+    .then((finalPath) => {
+      job.done = true;
+      notifyWaiters();
+      tryCleanupTmp();
+      return finalPath;
+    })
+    .catch((err) => {
+      job.error = err instanceof Error ? err : new Error(String(err));
+      job.done = true;
+      notifyWaiters();
+      tryCleanupTmp();
+      throw job.error;
+    })
+    .finally(() => {
+      activeJobs.delete(safeFp);
+    });
+
+  // Evitar unhandledRejection cuando se precalienta en segundo plano
+  job.completionPromise.catch(() => {});
+
+  activeJobs.set(safeFp, job);
+  return job;
+}
+
 /**
- * Convierte al vuelo archivos .dat (VCD/MPEG-1), .avi, .mpg o .cdg+mp3 a un archivo MP4 H.264/AAC
- * cacheado por huella digital en la carpeta local del usuario para reproducción instantánea con
- * soporte completo de Play, Pausa, Stop, barra de progreso (seek), volumen, velocidad y tono.
+ * Resuelve de inmediato el archivo reproducible:
+ * - Si no requiere transcodificación (.mp4 H.264/HEVC) o ya existe en caché (_v2.mp4), devuelve kind: 'file' al instante.
+ * - Si requiere transcodificación (.divx, .avi, .dat, .mpg, mpeg4) y aún no está en caché, arranca fMP4 progresivo
+ *   y devuelve kind: 'progressive' apenas están listos los primeros 128 KB (~1.5s), mientras guarda el _v2.mp4 completo en caché.
+ */
+export async function resolvePlayableSource(
+  safePath: string,
+  fingerprint: string,
+  extension: string,
+  videoCodec?: string | null,
+): Promise<PlayableSourceResult> {
+  if (!needsTranscoding(extension, videoCodec)) {
+    return { kind: 'file', path: safePath, mimeType: '' };
+  }
+
+  const { safeFp, targetMp4 } = getCachePaths(fingerprint);
+
+  if (isValidCachedMp4(targetMp4)) {
+    return { kind: 'file', path: targetMp4, mimeType: 'video/mp4' };
+  }
+
+  const job = startOrGetTranscodeJob(safePath, safeFp, targetMp4, extension);
+
+  // Esperar únicamente a que los primeros 128 KB del fMP4 estén en disco (~1.5s) para iniciar reproducción al instante
+  while (!job.done) {
+    try {
+      if (fs.existsSync(job.tmpPath)) {
+        const st = fs.statSync(job.tmpPath);
+        if (st.size >= INITIAL_READY_BYTES) {
+          break;
+        }
+      }
+    } catch {
+      // Continuar esperando
+    }
+    await job.waitForDataOrEnd(80);
+  }
+
+  if (job.error) {
+    throw job.error;
+  }
+
+  if (job.done && isValidCachedMp4(targetMp4)) {
+    return { kind: 'file', path: targetMp4, mimeType: 'video/mp4' };
+  }
+
+  return { kind: 'progressive', tmpPath: job.tmpPath, job, mimeType: 'video/mp4' };
+}
+
+/**
+ * Precalienta en segundo plano un archivo que requiera transcodificación (ej. al añadirlo a la Cola),
+ * para que esté 100% cacheado antes de que termine la cuenta regresiva.
+ */
+export function prewarmPlayableFile(
+  safePath: string,
+  fingerprint: string,
+  extension: string,
+  videoCodec?: string | null,
+): void {
+  if (!needsTranscoding(extension, videoCodec)) return;
+  if (!fs.existsSync(safePath)) return;
+  const { safeFp, targetMp4 } = getCachePaths(fingerprint);
+  if (isValidCachedMp4(targetMp4)) return;
+  startOrGetTranscodeJob(safePath, safeFp, targetMp4, extension);
+}
+
+/**
+ * Compatibilidad directa cuando se requiere esperar el archivo completo en disco.
  */
 export async function ensurePlayableFile(
   safePath: string,
@@ -82,39 +268,12 @@ export async function ensurePlayableFile(
   if (!needsTranscoding(extension, videoCodec)) {
     return { path: safePath, mimeType: '' };
   }
-
-  const cacheDir = path.join(app.getPath('userData'), 'transcode-cache');
-  if (!fs.existsSync(cacheDir)) {
-    fs.mkdirSync(cacheDir, { recursive: true });
+  const { safeFp, targetMp4 } = getCachePaths(fingerprint);
+  if (isValidCachedMp4(targetMp4)) {
+    return { path: targetMp4, mimeType: 'video/mp4' };
   }
-  purgeLegacyCacheFiles(cacheDir);
-
-  const safeFp = (fingerprint || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
-  const targetMp4 = path.join(cacheDir, `${safeFp}_${TRANSCODE_CACHE_VERSION}.mp4`);
-
-  if (fs.existsSync(targetMp4)) {
-    try {
-      const stat = fs.statSync(targetMp4);
-      if (stat.size > 1024) {
-        return { path: targetMp4, mimeType: 'video/mp4' };
-      }
-    } catch {
-      // Regenerar si está corrupto
-    }
-  }
-
-  const existingJob = activeJobs.get(safeFp);
-  if (existingJob) {
-    const outPath = await existingJob;
-    return { path: outPath, mimeType: 'video/mp4' };
-  }
-
-  const jobPromise = runFfmpegTranscode(safePath, targetMp4, extension.toLowerCase()).finally(() => {
-    activeJobs.delete(safeFp);
-  });
-
-  activeJobs.set(safeFp, jobPromise);
-  const finalPath = await jobPromise;
+  const job = startOrGetTranscodeJob(safePath, safeFp, targetMp4, extension);
+  const finalPath = await job.completionPromise;
   return { path: finalPath, mimeType: 'video/mp4' };
 }
 
@@ -131,10 +290,14 @@ function findSiblingAudioForCdg(cdgPath: string): string | null {
   return null;
 }
 
-function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): Promise<string> {
+function runFfmpegProgressiveTranscode(
+  inputPath: string,
+  tmpOutput: string,
+  outputMp4: string,
+  ext: string,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const ffmpegBin = resolveFfmpegPath();
-    const tmpOutput = `${outputMp4}.tmp.mp4`;
 
     const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
 
@@ -151,15 +314,25 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
         'veryfast',
         '-crf',
         '18',
+        '-threads',
+        '2',
+        '-g',
+        '50',
         '-pix_fmt',
         'yuv420p',
       );
       if (siblingAudio) {
         args.push('-c:a', 'aac', '-b:a', '192k', '-shortest');
       }
-      args.push('-movflags', '+faststart', tmpOutput);
+      args.push(
+        '-f',
+        'mp4',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
+        tmpOutput,
+      );
     } else {
-      // .dat (VCD/MPEG-1), .avi, .divx, .mpg, .mpeg y otros códecs heredados (con desentrelazado selectivo yadif=0:-1:1)
+      // .dat (VCD/MPEG-1), .avi, .divx, .mpg, .mpeg y mpeg4 (con yadif=0:-1:1, veryfast, crf 18 y fMP4 progresivo)
       args.push(
         '-fflags',
         '+genpts+discardcorrupt',
@@ -177,6 +350,10 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
         'veryfast',
         '-crf',
         '18',
+        '-threads',
+        '2',
+        '-g',
+        '50',
         '-pix_fmt',
         'yuv420p',
         '-c:a',
@@ -185,8 +362,10 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
         '192k',
         '-ac',
         '2',
+        '-f',
+        'mp4',
         '-movflags',
-        '+faststart',
+        'frag_keyframe+empty_moov+default_base_moof',
         tmpOutput,
       );
     }
@@ -199,24 +378,19 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
     });
 
     child.on('error', (err) => {
-      cleanupTmp(tmpOutput);
       reject(new Error(`No se pudo iniciar FFmpeg para reproducir ${ext}: ${err.message}`));
     });
 
     child.on('close', (code) => {
       if (code === 0 && fs.existsSync(tmpOutput)) {
         try {
-          if (fs.existsSync(outputMp4)) {
-            fs.unlinkSync(outputMp4);
-          }
-          fs.renameSync(tmpOutput, outputMp4);
+          // copyFileSync es 100% seguro en Windows aunque tmpOutput esté abierto en lectura por <video>
+          fs.copyFileSync(tmpOutput, outputMp4);
           resolve(outputMp4);
-        } catch (renameErr) {
-          cleanupTmp(tmpOutput);
-          reject(renameErr);
+        } catch (copyErr) {
+          reject(copyErr);
         }
       } else {
-        cleanupTmp(tmpOutput);
         reject(new Error(`FFmpeg falló al convertir el archivo (${code}): ${stderr.trim()}`));
       }
     });
@@ -227,6 +401,6 @@ function cleanupTmp(file: string): void {
   try {
     if (fs.existsSync(file)) fs.unlinkSync(file);
   } catch {
-    // Ignorar error de limpieza temporal
+    // Ignorar si algún lector aún no cerró el descriptor
   }
 }

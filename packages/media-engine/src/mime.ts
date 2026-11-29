@@ -7,6 +7,7 @@ const MIME_MAP: Record<string, string> = {
   '.webm': 'video/webm',
   '.mkv': 'video/x-matroska',
   '.avi': 'video/x-msvideo',
+  '.divx': 'video/x-msvideo',
   '.dat': 'video/mpeg',
   '.mpg': 'video/mpeg',
   '.mpeg': 'video/mpeg',

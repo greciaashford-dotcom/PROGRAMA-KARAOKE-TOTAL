@@ -14,6 +14,7 @@ import {
 import { MediaFolderWatcher } from '@karaoke/media-indexer';
 import { Database as DatabaseInstance } from 'better-sqlite3';
 import { registerAllIpcHandlers } from './ipc/index.js';
+import { syncFolderIncremental } from './ipc/library-handlers.js';
 import { registerMediaProtocol } from './protocols/media-protocol.js';
 import { VolumesStore } from './storage/volumes-store.js';
 import { createOperatorWindow } from './windows/operator-window.js';
@@ -117,24 +118,36 @@ export class AppLifecycle {
     playbackRepo.resetPlaybackState();
     playbackRepo.updatePlaybackState({ sessionId: null });
 
-    // Reconstruir watchers para todas las carpetas autorizadas y habilitadas
+    // Reconstruir watchers y ejecutar sincronización incremental rápida de carpetas habilitadas (detecta nuevos .divx, .mp4, .dat, etc.)
+    const startupScanMap = new Map<string, AbortController>();
+    const sendStartupProgress = (progress: unknown) => {
+      if (this.operatorWindow && !this.operatorWindow.isDestroyed()) {
+        this.operatorWindow.webContents.send(IPC_CHANNELS.EVENT_SCAN_PROGRESS, progress);
+      }
+    };
+
     const folders = mediaRepo.listFolders();
     for (const folder of folders) {
       if (folder.enabled) {
         const fullFolder = mediaRepo.getFolderById(folder.id);
         if (fullFolder?.absolutePath) {
           this.watcher.watchFolder(folder.id, fullFolder.absolutePath, (event) => {
-            if (this.operatorWindow && !this.operatorWindow.isDestroyed()) {
-              this.operatorWindow.webContents.send(IPC_CHANNELS.EVENT_SCAN_PROGRESS, {
-                folderId: event.folderId,
-                type: event.type,
-                status: 'COMPLETED',
-              });
+            if (!startupScanMap.has(event.folderId)) {
+              syncFolderIncremental(mediaRepo, event.folderId, sendStartupProgress, startupScanMap);
             }
           });
         }
       }
     }
+
+    // Lanzar escaneo incremental automático apenas cargue la interfaz para incorporar archivos nuevos (ej. .divx) sin reescanear los ya existentes
+    setTimeout(() => {
+      for (const folder of mediaRepo.listFolders()) {
+        if (folder.enabled) {
+          syncFolderIncremental(mediaRepo, folder.id, sendStartupProgress, startupScanMap);
+        }
+      }
+    }, 1200);
 
     registerAllIpcHandlers({
       settingsRepo,

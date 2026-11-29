@@ -17,6 +17,8 @@ export const PublicScreen: React.FC = () => {
   const [playbackState, setPlaybackState] = useState<PlaybackStatus>('IDLE');
   const playbackStateRef = useRef<PlaybackStatus>('IDLE');
   const positionMsRef = useRef<number>(0);
+  const lastSeekSeqRef = useRef<number>(0);
+  const initialSyncedUrlRef = useRef<string | null>(null);
 
   const [currentMediaUrl, setCurrentMediaUrl] = useState<string | null>(null);
   const currentMediaUrlRef = useRef<string | null>(null);
@@ -77,15 +79,30 @@ export const PublicScreen: React.FC = () => {
     setNextQueueItem(pending[0] || null);
   };
 
-  const handleSnapshot = (snapshot: PlaybackSnapshotDTO) => {
+  const handleSnapshot = (snapshot: PlaybackSnapshotDTO & { seekSeq?: number }) => {
+    const prevState = playbackStateRef.current;
     playbackStateRef.current = snapshot.state;
     positionMsRef.current = snapshot.positionMs;
-    setPlaybackState(snapshot.state);
 
-    if (snapshot.mediaAssetId && (snapshot.state === 'PLAYING' || snapshot.state === 'PAUSED' || snapshot.state === 'READY')) {
+    // Solo re-renderizar React si cambió el estado real del reproductor
+    if (prevState !== snapshot.state) {
+      setPlaybackState(snapshot.state);
+    }
+
+    const isExplicitSeek =
+      typeof snapshot.seekSeq === 'number' && snapshot.seekSeq !== lastSeekSeqRef.current;
+    if (typeof snapshot.seekSeq === 'number') {
+      lastSeekSeqRef.current = snapshot.seekSeq;
+    }
+
+    if (
+      snapshot.mediaAssetId &&
+      (snapshot.state === 'PLAYING' || snapshot.state === 'PAUSED' || snapshot.state === 'READY')
+    ) {
       const url = `karaoke-media://asset/${snapshot.mediaAssetId}`;
       if (currentMediaUrlRef.current !== url) {
         currentMediaUrlRef.current = url;
+        initialSyncedUrlRef.current = null;
         setCurrentMediaUrl(url);
         setIsAudioOnlyTrack(false);
 
@@ -95,33 +112,40 @@ export const PublicScreen: React.FC = () => {
           setShowIntroBanner(false);
         }, 5500);
       }
-    } else if (snapshot.state === 'STOPPED' || snapshot.state === 'IDLE' || snapshot.state === 'ENDED') {
-      currentMediaUrlRef.current = null;
-      setCurrentMediaUrl(null);
-      setShowIntroBanner(false);
+    } else if (
+      snapshot.state === 'STOPPED' ||
+      snapshot.state === 'IDLE' ||
+      snapshot.state === 'ENDED'
+    ) {
+      if (currentMediaUrlRef.current !== null) {
+        currentMediaUrlRef.current = null;
+        initialSyncedUrlRef.current = null;
+        setCurrentMediaUrl(null);
+        setShowIntroBanner(false);
+      }
     }
 
     if (videoRef.current) {
-      videoRef.current.muted = true; // Audio maestro gestionado por la Consola (evita doble sonido y aplica pitch shift)
+      videoRef.current.muted = true; // Audio maestro gestionado por la Consola
       const targetSpeed = overlayRef.current.playbackSpeed || 1;
       if (videoRef.current.playbackRate !== targetSpeed) {
         videoRef.current.playbackRate = targetSpeed;
       }
 
       if (snapshot.state === 'PLAYING') {
+        // Solo hacer seek si el operador movió explícitamente la barra de progreso (evita saltos de GOP y garantiza 60 FPS fluidos)
+        if (isExplicitSeek) {
+          videoRef.current.currentTime = snapshot.positionMs / 1000;
+        }
         if (videoRef.current.paused) {
           videoRef.current.play().catch(() => {});
-        }
-        const drift = Math.abs(videoRef.current.currentTime * 1000 - snapshot.positionMs);
-        if (drift > 300) {
-          videoRef.current.currentTime = snapshot.positionMs / 1000;
         }
       } else if (snapshot.state === 'PAUSED') {
         if (!videoRef.current.paused) {
           videoRef.current.pause();
         }
         const drift = Math.abs(videoRef.current.currentTime * 1000 - snapshot.positionMs);
-        if (drift > 100) {
+        if (isExplicitSeek || drift > 250) {
           videoRef.current.currentTime = snapshot.positionMs / 1000;
         }
       } else if (
@@ -129,7 +153,9 @@ export const PublicScreen: React.FC = () => {
         snapshot.state === 'IDLE' ||
         snapshot.state === 'ENDED'
       ) {
-        videoRef.current.pause();
+        if (!videoRef.current.paused) {
+          videoRef.current.pause();
+        }
         videoRef.current.currentTime = 0;
       }
     }
@@ -202,8 +228,15 @@ export const PublicScreen: React.FC = () => {
       setIsAudioOnlyTrack(false);
     }
 
-    if (positionMsRef.current > 200) {
-      videoRef.current.currentTime = positionMsRef.current / 1000;
+    // Sincronizar posición inicial una única vez si la Pantalla Pública se abrió a mitad de canción
+    if (
+      initialSyncedUrlRef.current !== currentMediaUrlRef.current &&
+      currentMediaUrlRef.current !== null
+    ) {
+      initialSyncedUrlRef.current = currentMediaUrlRef.current;
+      if (positionMsRef.current > 800) {
+        videoRef.current.currentTime = positionMsRef.current / 1000;
+      }
     }
 
     if (playbackStateRef.current === 'PLAYING' && videoRef.current.paused) {
@@ -249,6 +282,7 @@ export const PublicScreen: React.FC = () => {
         <video
           ref={videoRef}
           src={currentMediaUrl}
+          preload="auto"
           muted
           playsInline
           onCanPlay={handleCanPlay}
@@ -257,6 +291,8 @@ export const PublicScreen: React.FC = () => {
             height: '100%',
             objectFit: 'contain',
             display: isVideoActive ? 'block' : 'none',
+            willChange: 'transform',
+            backfaceVisibility: 'hidden',
           }}
         />
       )}

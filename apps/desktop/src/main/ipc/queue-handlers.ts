@@ -11,7 +11,14 @@ import {
   err,
   ErrorCode,
 } from '@karaoke/contracts';
-import { QueueRepository, SingerRepository, SessionRepository } from '@karaoke/database';
+import {
+  QueueRepository,
+  SingerRepository,
+  SessionRepository,
+  MediaRepository,
+} from '@karaoke/database';
+import { assertSafePath } from '@karaoke/media-indexer';
+import { prewarmPlayableFile } from '../protocols/transcoder.js';
 import { z } from 'zod';
 
 const SessionIdSchema = z.object({
@@ -22,6 +29,7 @@ export function registerQueueHandlers(
   queueRepo: QueueRepository,
   singerRepo: SingerRepository,
   sessionRepo: SessionRepository,
+  mediaRepo: MediaRepository | undefined,
   getAllWindows: () => BrowserWindow[],
 ): void {
   const broadcastQueueUpdate = (sessionId: string) => {
@@ -68,6 +76,23 @@ export function registerQueueHandlers(
 
       const item = queueRepo.addToQueue(parseResult.data);
       broadcastQueueUpdate(parseResult.data.sessionId);
+
+      // Precalentar transcodificación en segundo plano si es .divx/.avi/.dat/mpeg4 mientras espera en cola
+      if (mediaRepo) {
+        const details = mediaRepo.getAssetFileDetailsBySongId(parseResult.data.songId);
+        if (details) {
+          assertSafePath(details.folderAbsolutePath, details.absolutePath)
+            .then((safePath) => {
+              prewarmPlayableFile(
+                safePath,
+                details.asset.fingerprint,
+                details.asset.extension,
+                details.asset.videoCodec,
+              );
+            })
+            .catch(() => {});
+        }
+      }
 
       return ok(item);
     } catch (error: unknown) {

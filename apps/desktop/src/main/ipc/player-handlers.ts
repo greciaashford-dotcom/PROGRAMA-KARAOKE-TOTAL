@@ -13,6 +13,7 @@ import {
   MediaRepository,
 } from '@karaoke/database';
 import { assertSafePath } from '@karaoke/media-indexer';
+import { prewarmPlayableFile } from '../protocols/transcoder.js';
 
 export function registerPlayerHandlers(
   playbackRepo: PlaybackRepository,
@@ -20,6 +21,10 @@ export function registerPlayerHandlers(
   mediaRepo: MediaRepository,
   getAllWindows: () => BrowserWindow[],
 ): void {
+  let livePositionMs = 0;
+  let liveDurationMs = 0;
+  let seekSeq = 0;
+
   const broadcast = (channel: string, data: unknown) => {
     const windows = getAllWindows();
     for (const win of windows) {
@@ -34,10 +39,15 @@ export function registerPlayerHandlers(
     broadcast(IPC_CHANNELS.EVENT_QUEUE_UPDATED, { sessionId, items });
   };
 
-  // 1. Obtener estado actual del reproductor
+  // 1. Obtener estado actual del reproductor (con posición viva en RAM sin bloqueo de disco)
   ipcMain.handle(IPC_CHANNELS.PLAYER_GET_STATE, async () => {
     try {
-      return ok(playbackRepo.getPlaybackState());
+      const snap = playbackRepo.getPlaybackState();
+      return ok({
+        ...snap,
+        positionMs: livePositionMs > 0 ? livePositionMs : snap.positionMs,
+        durationMs: liveDurationMs > 0 ? liveDurationMs : snap.durationMs,
+      });
     } catch (error) {
       console.error('Error al obtener estado del reproductor:', error);
       return err(ErrorCode.DATABASE_ERROR, 'No se pudo consultar el estado del reproductor.');
@@ -127,8 +137,17 @@ export function registerPlayerHandlers(
           queueRepo.transitionQueueItem(targetItem.id, 'READY');
         }
 
+        prewarmPlayableFile(
+          safePath,
+          fileDetails.asset.fingerprint,
+          fileDetails.asset.extension,
+          fileDetails.asset.videoCodec,
+        );
+
         const mediaUrl = `karaoke-media://asset/${targetItem.song.mediaAssetId}`;
         const durationMs = targetItem.song.asset.durationMs ?? 0;
+        livePositionMs = 0;
+        liveDurationMs = durationMs;
 
         const snapshot = playbackRepo.updatePlaybackState({
           sessionId: payload.sessionId,
@@ -215,8 +234,17 @@ export function registerPlayerHandlers(
           }
         }
 
+        prewarmPlayableFile(
+          safePath,
+          fileDetails.asset.fingerprint,
+          fileDetails.asset.extension,
+          fileDetails.asset.videoCodec,
+        );
+
         const mediaUrl = `karaoke-media://asset/${payload.mediaAssetId}`;
         const durationMs = fileDetails.asset.durationMs ?? 0;
+        livePositionMs = 0;
+        liveDurationMs = durationMs;
 
         const snapshot = playbackRepo.updatePlaybackState({
           sessionId: activeSessionId ?? null,
@@ -309,12 +337,16 @@ export function registerPlayerHandlers(
             }
           }
 
-          const snapshot = playbackRepo.updatePlaybackState({ state: 'PAUSED' });
+          const snapshot = playbackRepo.updatePlaybackState({
+            state: 'PAUSED',
+            positionMs: livePositionMs,
+          });
           broadcast(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, snapshot);
           return ok(snapshot);
         }
 
         case 'STOP': {
+          livePositionMs = 0;
           if (currentState.queueItemId && currentState.sessionId) {
             try {
               const items = queueRepo.getQueueForSession(currentState.sessionId);
@@ -339,10 +371,12 @@ export function registerPlayerHandlers(
         }
 
         case 'SEEK': {
+          livePositionMs = cmd.positionMs;
+          seekSeq += 1;
           const snapshot = playbackRepo.updatePlaybackState({
             positionMs: cmd.positionMs,
           });
-          broadcast(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, snapshot);
+          broadcast(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, { ...snapshot, seekSeq });
           return ok(snapshot);
         }
 
@@ -409,6 +443,7 @@ export function registerPlayerHandlers(
           }
         }
 
+        livePositionMs = 0;
         const snapshot = playbackRepo.updatePlaybackState({
           state: 'ENDED',
           positionMs: 0,
@@ -423,21 +458,20 @@ export function registerPlayerHandlers(
     },
   );
 
-  // 6. Actualización periódica de progreso/tiempo desde el motor de reproducción (sincroniza Pantalla Pública en tiempo real)
+  // 6. Seguimiento ligero de tiempo en RAM (cero escrituras a disco SQLite y cero seeks forzados en Pantalla Pública)
   ipcMain.handle(
     IPC_CHANNELS.PLAYER_UPDATE_PROGRESS,
     async (_event, payload: { positionMs: number; durationMs?: number }) => {
-      try {
-        const snapshot = playbackRepo.updatePlaybackState({
-          positionMs: payload.positionMs,
-          durationMs: payload.durationMs,
-        });
-        broadcast(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, snapshot);
-        return ok(snapshot);
-      } catch (error) {
-        console.error('Error actualizando progreso de reproducción:', error);
-        return err(ErrorCode.DATABASE_ERROR, 'Error actualizando progreso.');
+      livePositionMs = Math.max(0, Math.floor(payload.positionMs || 0));
+      if (payload.durationMs && payload.durationMs > 0) {
+        liveDurationMs = Math.floor(payload.durationMs);
       }
+      const base = playbackRepo.getPlaybackState();
+      return ok({
+        ...base,
+        positionMs: livePositionMs,
+        durationMs: liveDurationMs || base.durationMs,
+      });
     },
   );
 }
