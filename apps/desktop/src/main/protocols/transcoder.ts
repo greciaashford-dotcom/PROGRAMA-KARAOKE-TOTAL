@@ -3,8 +3,9 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-const TRANSCODE_EXTENSIONS = new Set(['.dat', '.avi', '.mpg', '.mpeg', '.cdg']);
+const TRANSCODE_EXTENSIONS = new Set(['.dat', '.avi', '.divx', '.mpg', '.mpeg', '.cdg']);
 const TRANSCODE_VIDEO_CODECS = new Set([
+  'mpeg4',
   'mpeg1video',
   'mpeg2video',
   'msmpeg4',
@@ -18,6 +19,33 @@ const TRANSCODE_VIDEO_CODECS = new Set([
   'wmv2',
   'wmv3',
 ]);
+
+const TRANSCODE_CACHE_VERSION = 'v2';
+let legacyCachePurged = false;
+
+function purgeLegacyCacheFiles(cacheDir: string): void {
+  if (legacyCachePurged) return;
+  legacyCachePurged = true;
+  try {
+    if (!fs.existsSync(cacheDir)) return;
+    const entries = fs.readdirSync(cacheDir);
+    for (const name of entries) {
+      if (
+        name.endsWith('.mp4') &&
+        !name.endsWith(`_${TRANSCODE_CACHE_VERSION}.mp4`) &&
+        !name.endsWith('.tmp.mp4')
+      ) {
+        try {
+          fs.unlinkSync(path.join(cacheDir, name));
+        } catch {
+          // Ignorar si algún archivo está bloqueado temporalmente
+        }
+      }
+    }
+  } catch {
+    // Ignorar error de lectura de directorio
+  }
+}
 
 const activeJobs = new Map<string, Promise<string>>();
 
@@ -59,9 +87,10 @@ export async function ensurePlayableFile(
   if (!fs.existsSync(cacheDir)) {
     fs.mkdirSync(cacheDir, { recursive: true });
   }
+  purgeLegacyCacheFiles(cacheDir);
 
   const safeFp = (fingerprint || 'track').replace(/[^a-zA-Z0-9_-]/g, '');
-  const targetMp4 = path.join(cacheDir, `${safeFp}.mp4`);
+  const targetMp4 = path.join(cacheDir, `${safeFp}_${TRANSCODE_CACHE_VERSION}.mp4`);
 
   if (fs.existsSync(targetMp4)) {
     try {
@@ -119,9 +148,9 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
         '-c:v',
         'libx264',
         '-preset',
-        'ultrafast',
+        'veryfast',
         '-crf',
-        '23',
+        '18',
         '-pix_fmt',
         'yuv420p',
       );
@@ -130,7 +159,7 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
       }
       args.push('-movflags', '+faststart', tmpOutput);
     } else {
-      // .dat (VCD/MPEG-1), .avi, .mpg, .mpeg y otros códecs heredados
+      // .dat (VCD/MPEG-1), .avi, .divx, .mpg, .mpeg y otros códecs heredados (con desentrelazado selectivo yadif=0:-1:1)
       args.push(
         '-fflags',
         '+genpts+discardcorrupt',
@@ -140,12 +169,14 @@ function runFfmpegTranscode(inputPath: string, outputMp4: string, ext: string): 
         '0:v:0?',
         '-map',
         '0:a:0?',
+        '-vf',
+        'yadif=0:-1:1',
         '-c:v',
         'libx264',
         '-preset',
-        'ultrafast',
+        'veryfast',
         '-crf',
-        '23',
+        '18',
         '-pix_fmt',
         'yuv420p',
         '-c:a',

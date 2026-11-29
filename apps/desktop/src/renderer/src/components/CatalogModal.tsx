@@ -284,6 +284,7 @@ export const CatalogModal: React.FC<CatalogModalProps> = ({
               <option value=".mp4">Vídeo (.MP4)</option>
               <option value=".mkv">Vídeo (.MKV)</option>
               <option value=".avi">Vídeo (.AVI)</option>
+              <option value=".divx">Vídeo (.DIVX)</option>
               <option value=".cdg">CD+G Karaoke (.CDG)</option>
               <option value=".mp3">Audio (.MP3)</option>
             </select>

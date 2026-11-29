@@ -6,6 +6,7 @@ export const ALLOWED_MEDIA_EXTENSIONS = new Set([
   '.mkv',
   '.mov',
   '.avi',
+  '.divx',
   '.mpg',
   '.mpeg',
   '.cdg',
