@@ -1,15 +1,9 @@
 import type { SfxCategory, SfxFileEntryDTO, SfxManifestDTO } from '../../../preload/types.js';
 import { audioMixerEngine } from './audio-mixer-engine.js';
-import {
-  playApplause as playSynthApplause,
-  playCheers as playSynthCheers,
-  playLaughter as playSynthLaughter,
-  stopAllEffects as stopSynthEffects,
-} from './sound-effects.js';
 
 interface PreloadedSfxBuffer {
   name: string;
-  url: string;
+  cacheKey: string;
   buffer: AudioBuffer;
 }
 
@@ -29,15 +23,22 @@ export interface SfxCountsSnapshot {
   laughs: number;
 }
 
+function toExactArrayBuffer(u8: Uint8Array): ArrayBuffer {
+  const copy = new ArrayBuffer(u8.byteLength);
+  new Uint8Array(copy).set(u8);
+  return copy;
+}
+
 /**
- * SfxManager — Motor profesional de baja latencia (0 ms) para archivos .wav / .mp3 / .ogg en disco:
- * - Precarga todos los audios de `sfx/{applause,ovation,laughs}` decodificados como PCM `AudioBuffer` en memoria RAM.
- * - Recarga incremental en caliente cuando el usuario añade, reemplaza o borra archivos en `sfx/`.
- * - Selección aleatoria sin repetir el mismo archivo dos veces seguidas (`lastPlayedByCategory`).
- * - Control de volumen independiente en tiempo real + `stopAll(fadeMs = 400)` con rampa suave sin chasquidos.
+ * SfxManager — Motor profesional 100% basado en los archivos reales del usuario en `sfx/{applause,ovation,laughs}`:
+ * - Lee los bytes directamente desde el disco vía IPC (`readSfxFile`) sin caché de navegador ni errores con tildes/espacios.
+ * - Soporta WAV 16-bit, 24-bit, 32-bit, MP3 y OGG (con reconversión transparente a PCM 16-bit en memoria si un encabezado WAV exótico no es aceptado por Chromium).
+ * - Precarga todos los audios como `AudioBuffer` en memoria RAM al iniciar (latencia 0 ms).
+ * - Recarga automática en caliente cuando cambian los archivos en disco + selección aleatoria sin repetir dos veces seguidas.
+ * - Cero sonidos sintéticos antiguos: reproduce exclusivamente tus archivos reales de la carpeta `sfx/`.
  */
 class SfxManager {
-  private decodedByUrl = new Map<string, AudioBuffer>();
+  private decodedByKey = new Map<string, AudioBuffer>();
   private bank: Record<SfxCategory, PreloadedSfxBuffer[]> = {
     applause: [],
     ovation: [],
@@ -56,6 +57,7 @@ class SfxManager {
   private masterMuted = false;
   private rootPath = '';
   private initialized = false;
+  private loadingPromise: Promise<SfxCountsSnapshot> | null = null;
   private unsubSfxUpdated: (() => void) | null = null;
   private listeners = new Set<(counts: SfxCountsSnapshot) => void>();
 
@@ -104,15 +106,54 @@ class SfxManager {
     }
   }
 
-  public async reloadFromDisk(): Promise<SfxCountsSnapshot> {
+  public async reloadFromDisk(forceClearCache = false): Promise<SfxCountsSnapshot> {
+    if (forceClearCache) {
+      this.decodedByKey.clear();
+    }
     if (!window.karaokeAPI?.scanSfx) {
       return this.getCounts();
     }
-    const res = await window.karaokeAPI.scanSfx();
-    if (res.success && res.data) {
-      await this.loadManifest(res.data);
+
+    const runLoad = async () => {
+      const res = await window.karaokeAPI.scanSfx();
+      if (res.success && res.data) {
+        await this.loadManifest(res.data);
+      }
+      return this.getCounts();
+    };
+
+    this.loadingPromise = runLoad().finally(() => {
+      this.loadingPromise = null;
+    });
+
+    return this.loadingPromise;
+  }
+
+  private async decodeSingleEntry(
+    ctx: AudioContext,
+    cat: SfxCategory,
+    entry: SfxFileEntryDTO,
+  ): Promise<AudioBuffer | null> {
+    if (window.karaokeAPI?.readSfxFile) {
+      const rawRes = await window.karaokeAPI.readSfxFile(cat, entry.name, false);
+      if (rawRes.success && rawRes.data && rawRes.data.byteLength > 44) {
+        try {
+          return await ctx.decodeAudioData(toExactArrayBuffer(rawRes.data));
+        } catch {
+          // Si el WAV tiene encabezado extensible/24-bit/32-bit no soportado por Chromium, convertir a PCM 16-bit al vuelo
+          const pcmRes = await window.karaokeAPI.readSfxFile(cat, entry.name, true);
+          if (pcmRes.success && pcmRes.data && pcmRes.data.byteLength > 44) {
+            return await ctx.decodeAudioData(toExactArrayBuffer(pcmRes.data));
+          }
+        }
+      }
     }
-    return this.getCounts();
+
+    // Fallback secundario por protocolo si no estuviera readSfxFile
+    const resp = await fetch(entry.url, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const arr = await resp.arrayBuffer();
+    return await ctx.decodeAudioData(arr.slice(0));
   }
 
   private async loadManifest(manifest: SfxManifestDTO): Promise<void> {
@@ -120,7 +161,7 @@ class SfxManager {
     const ctx = audioMixerEngine.getAudioContext();
     if (!ctx) return;
 
-    const validUrls = new Set<string>();
+    const validKeys = new Set<string>();
     const nextBank: Record<SfxCategory, PreloadedSfxBuffer[]> = {
       applause: [],
       ovation: [],
@@ -135,37 +176,38 @@ class SfxManager {
 
       await Promise.all(
         entries.map(async (entry) => {
-          validUrls.add(entry.url);
-          let audioBuf = this.decodedByUrl.get(entry.url);
+          const cacheKey = `${cat}/${entry.name}|${entry.sizeBytes}|${entry.mtimeMs}`;
+          validKeys.add(cacheKey);
+
+          let audioBuf = this.decodedByKey.get(cacheKey);
           if (!audioBuf) {
             try {
-              const resp = await fetch(entry.url);
-              if (!resp.ok) return;
-              const arrayBuf = await resp.arrayBuffer();
-              audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
-              this.decodedByUrl.set(entry.url, audioBuf);
+              const decoded = await this.decodeSingleEntry(ctx, cat, entry);
+              if (!decoded) return;
+              audioBuf = decoded;
+              this.decodedByKey.set(cacheKey, audioBuf);
             } catch (err) {
               console.warn(`[SfxManager] No se pudo decodificar ${entry.name}:`, err);
               return;
             }
           }
+
           loadedList.push({
             name: entry.name,
-            url: entry.url,
+            cacheKey,
             buffer: audioBuf,
           });
         }),
       );
 
-      // Mantener orden determinista para la bolsa de candidatos
       loadedList.sort((a, b) => a.name.localeCompare(b.name, 'es'));
       nextBank[cat] = loadedList;
     }
 
-    // Liberar de RAM audios antiguos que fueron eliminados o reemplazados en disco
-    for (const cachedUrl of Array.from(this.decodedByUrl.keys())) {
-      if (!validUrls.has(cachedUrl)) {
-        this.decodedByUrl.delete(cachedUrl);
+    // Liberar de RAM cualquier versión anterior reemplazada o borrada
+    for (const key of Array.from(this.decodedByKey.keys())) {
+      if (!validKeys.has(key)) {
+        this.decodedByKey.delete(key);
       }
     }
 
@@ -222,35 +264,16 @@ class SfxManager {
     return chosen;
   }
 
-  /**
-   * Reproduce un efecto de la categoría indicada con latencia 0 ms desde RAM.
-   * Si había otro efecto sonando, realiza un fade-out rápido de 140 ms sobre el anterior para evitar saturación.
-   */
-  public play(
+  private startBufferPlayback(
     category: SfxCategory,
+    chosen: PreloadedSfxBuffer,
     onEnded?: () => void,
   ): { playedFile: string | null; durationMs: number } {
-    // Cortar con fade rápido cualquier efecto previo para evitar superposición o saturación
-    this.fadeOutExistingVoices(140, false);
-    stopSynthEffects();
-
-    const chosen = this.pickRandomWithoutRepeat(category);
     const ctx = audioMixerEngine.getAudioContext();
     const dest = audioMixerEngine.getSfxDestinationNode() || ctx?.destination || null;
-
-    if (!chosen || !ctx || !dest) {
-      // Respaldo sintético si el usuario dejó la subcarpeta temporalmente sin archivos .wav
-      const gain = this.getEffectiveGain();
-      if (category === 'applause') {
-        playSynthApplause(5000, gain, onEnded);
-        return { playedFile: null, durationMs: 5000 };
-      }
-      if (category === 'ovation') {
-        playSynthCheers(gain, onEnded);
-        return { playedFile: null, durationMs: 4500 };
-      }
-      playSynthLaughter(gain, onEnded);
-      return { playedFile: null, durationMs: 3500 };
+    if (!ctx || !dest) {
+      if (onEnded) onEnded();
+      return { playedFile: null, durationMs: 0 };
     }
 
     if (ctx.state === 'suspended') {
@@ -263,7 +286,6 @@ class SfxManager {
     const gainNode = ctx.createGain();
     const now = ctx.currentTime;
     const targetGain = this.getEffectiveGain();
-    // Micro-ataque de 4 ms para evitar cualquier clic digital si la muestra arranca fuera de cruce por cero
     gainNode.gain.setValueAtTime(0.0001, now);
     gainNode.gain.linearRampToValueAtTime(targetGain, now + 0.004);
 
@@ -299,6 +321,38 @@ class SfxManager {
       playedFile: chosen.name,
       durationMs: Math.round(chosen.buffer.duration * 1000),
     };
+  }
+
+  /**
+   * Reproduce exclusivamente los archivos reales del usuario en `sfx/{applause,ovation,laughs}` con latencia 0 ms.
+   */
+  public play(
+    category: SfxCategory,
+    onEnded?: () => void,
+  ): { playedFile: string | null; durationMs: number } {
+    this.fadeOutExistingVoices(140, false);
+
+    const chosen = this.pickRandomWithoutRepeat(category);
+    if (chosen) {
+      return this.startBufferPlayback(category, chosen, onEnded);
+    }
+
+    // Si aún está terminando la carga inicial desde disco, esperar e iniciar en cuanto esté en RAM
+    const pending = this.loadingPromise || this.reloadFromDisk();
+    pending
+      .then(() => {
+        const loaded = this.pickRandomWithoutRepeat(category);
+        if (loaded) {
+          this.startBufferPlayback(category, loaded, onEnded);
+        } else if (onEnded) {
+          onEnded();
+        }
+      })
+      .catch(() => {
+        if (onEnded) onEnded();
+      });
+
+    return { playedFile: null, durationMs: 0 };
   }
 
   private fadeOutExistingVoices(fadeMs: number, invokeCallbacks: boolean): void {
@@ -356,11 +410,7 @@ class SfxManager {
     }
   }
 
-  /**
-   * Detiene todos los efectos activos con un fade-out suave (por defecto 400 ms) para cortar sin chasquidos.
-   */
   public stopAll(fadeMs: number = 400): void {
-    stopSynthEffects();
     this.fadeOutExistingVoices(fadeMs, false);
   }
 

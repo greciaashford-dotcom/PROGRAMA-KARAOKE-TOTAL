@@ -15,6 +15,7 @@ import {
   BookmarkCheck,
   Volume2,
   FolderOpen,
+  RefreshCw,
   Square,
 } from 'lucide-react';
 import { QueueItemDTO, QueueStatus } from '@karaoke/contracts';
@@ -28,6 +29,7 @@ export interface BottomQueueAndEffectsProps {
   isSfxPlaying: boolean;
   onChangeSfxVolume: (vol: number) => void;
   onStopSfx: () => void;
+  onReloadSfx: () => void;
   onOpenSfxFolder: () => void;
   onLaunchItem: (item: QueueItemDTO) => Promise<void>;
   onEditItem: (item: QueueItemDTO) => void;
@@ -47,6 +49,7 @@ export const BottomQueueAndEffects: React.FC<BottomQueueAndEffectsProps> = ({
   isSfxPlaying,
   onChangeSfxVolume,
   onStopSfx,
+  onReloadSfx,
   onOpenSfxFolder,
   onLaunchItem,
   onEditItem,
@@ -180,6 +183,16 @@ export const BottomQueueAndEffects: React.FC<BottomQueueAndEffectsProps> = ({
                 {sfxVolume}%
               </span>
             </div>
+
+            <button
+              type="button"
+              className="btn btn-dark btn-compact"
+              onClick={onReloadSfx}
+              title="Recargar en memoria los archivos .wav actuales de la carpeta sfx/"
+              style={{ padding: '0 8px' }}
+            >
+              <RefreshCw size={14} color="#F3D285" />
+            </button>
 
             <button
               type="button"

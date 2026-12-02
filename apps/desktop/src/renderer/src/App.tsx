@@ -929,6 +929,13 @@ export const App: React.FC = () => {
     }
   }, [showNotice]);
 
+  const handleReloadSfx = useCallback(async () => {
+    const counts = await sfxManager.reloadFromDisk(true);
+    showNotice(
+      `Audios SFX recargados desde ${counts.rootPath} (${counts.applause} aplausos, ${counts.ovation} ovaciones, ${counts.laughs} risas).`,
+    );
+  }, [showNotice]);
+
   // Atajos globales en fase de captura:
   // F1 -> Aplausos | F2 -> Ovación | F3 -> Risas (funcionan siempre sin importar dónde esté el foco)
   // F4 / Ctrl+B -> Abrir Catálogo | Espacio -> Play/Pausa | Esc / F12 -> Parada de Emergencia
@@ -1583,6 +1590,7 @@ export const App: React.FC = () => {
         isSfxPlaying={isAnyEffectActive}
         onChangeSfxVolume={handleApplauseVolumeChange}
         onStopSfx={handleStopSfx}
+        onReloadSfx={handleReloadSfx}
         onOpenSfxFolder={handleOpenSfxFolder}
         onLaunchItem={handleLaunchQueueItem}
         onEditItem={(item) => setEditingQueueItem(item)}

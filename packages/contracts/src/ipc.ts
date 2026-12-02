@@ -62,6 +62,7 @@ export const IPC_CHANNELS = {
 
   // Efectos de Sonido (SFX externos .wav/.mp3/.ogg)
   SFX_SCAN: 'sfx:scan',
+  SFX_READ_FILE: 'sfx:readFile',
   SFX_OPEN_FOLDER: 'sfx:openFolder',
 
   // Eventos Unidireccionales

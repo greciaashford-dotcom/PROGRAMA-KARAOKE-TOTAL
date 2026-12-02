@@ -80,6 +80,7 @@ const IPC_CHANNELS: typeof IpcChannelsType = {
   DISPLAY_GET_PUBLIC_WINDOW_STATUS: 'display:getPublicWindowStatus',
 
   SFX_SCAN: 'sfx:scan',
+  SFX_READ_FILE: 'sfx:readFile',
   SFX_OPEN_FOLDER: 'sfx:openFolder',
 
   EVENT_SCAN_PROGRESS: 'event:library:scanProgress',
@@ -193,6 +194,8 @@ const api: KaraokeAPI = {
 
   // Efectos de Sonido (SFX externos en disco)
   scanSfx: () => ipcRenderer.invoke(IPC_CHANNELS.SFX_SCAN),
+  readSfxFile: (category, name, transcodeToWav16) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SFX_READ_FILE, { category, name, transcodeToWav16 }),
   openSfxFolder: () => ipcRenderer.invoke(IPC_CHANNELS.SFX_OPEN_FOLDER),
 
   // Suscripciones a eventos seguros

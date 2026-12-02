@@ -165,6 +165,11 @@ export interface KaraokeAPI {
 
   // Efectos de Sonido (SFX externos en disco)
   scanSfx: () => Promise<Result<SfxManifestDTO>>;
+  readSfxFile: (
+    category: SfxCategory,
+    name: string,
+    transcodeToWav16?: boolean,
+  ) => Promise<Result<Uint8Array>>;
   openSfxFolder: () => Promise<Result<{ path: string }>>;
 
   // Suscripciones a eventos seguros
