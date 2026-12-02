@@ -60,12 +60,17 @@ export const IPC_CHANNELS = {
   DISPLAY_TOGGLE_PUBLIC_WINDOW: 'display:togglePublicWindow',
   DISPLAY_GET_PUBLIC_WINDOW_STATUS: 'display:getPublicWindowStatus',
 
+  // Efectos de Sonido (SFX externos .wav/.mp3/.ogg)
+  SFX_SCAN: 'sfx:scan',
+  SFX_OPEN_FOLDER: 'sfx:openFolder',
+
   // Eventos Unidireccionales
   EVENT_SCAN_PROGRESS: 'event:library:scanProgress',
   EVENT_QUEUE_UPDATED: 'event:queue:updated',
   EVENT_PLAYER_STATE_CHANGED: 'event:player:stateChanged',
   EVENT_MONITORS_CHANGED: 'event:display:monitorsChanged',
   EVENT_PUBLIC_OVERLAY_CHANGED: 'event:public:overlayChanged',
+  EVENT_SFX_UPDATED: 'event:sfx:updated',
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];

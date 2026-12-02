@@ -15,6 +15,7 @@ import { registerQueueHandlers } from './queue-handlers.js';
 import { registerPlayerHandlers } from './player-handlers.js';
 import { registerDisplayHandlers } from './display-handlers.js';
 import { registerVolumesHandlers } from './volumes-handlers.js';
+import { registerSfxHandlers } from './sfx-handlers.js';
 import { VolumesStore } from '../storage/volumes-store.js';
 
 export interface IpcRepositories {
@@ -51,4 +52,5 @@ export function registerAllIpcHandlers(repos: IpcRepositories): void {
     repos.getPublicWindow,
     repos.setPublicWindow,
   );
+  registerSfxHandlers(repos.getAllWindows);
 }

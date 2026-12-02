@@ -10,7 +10,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "clean": "pnpm -r run clean"
+    "clean": "pnpm -r run clean",
+    "normalize-sfx": "node scripts/normalize-sfx.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

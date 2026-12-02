@@ -13,6 +13,9 @@ import {
   Smile,
   RotateCcw,
   BookmarkCheck,
+  Volume2,
+  FolderOpen,
+  Square,
 } from 'lucide-react';
 import { QueueItemDTO, QueueStatus } from '@karaoke/contracts';
 import { cleanDisplayTitle } from '../utils/title-cleaner.js';
@@ -21,6 +24,11 @@ export interface BottomQueueAndEffectsProps {
   queue: QueueItemDTO[];
   memorizedSongs: Record<string, number>;
   defaultKaraokeVolume: number;
+  sfxVolume: number;
+  isSfxPlaying: boolean;
+  onChangeSfxVolume: (vol: number) => void;
+  onStopSfx: () => void;
+  onOpenSfxFolder: () => void;
   onLaunchItem: (item: QueueItemDTO) => Promise<void>;
   onEditItem: (item: QueueItemDTO) => void;
   onRemoveItem: (item: QueueItemDTO) => Promise<void>;
@@ -35,6 +43,11 @@ export const BottomQueueAndEffects: React.FC<BottomQueueAndEffectsProps> = ({
   queue,
   memorizedSongs,
   defaultKaraokeVolume,
+  sfxVolume,
+  isSfxPlaying,
+  onChangeSfxVolume,
+  onStopSfx,
+  onOpenSfxFolder,
   onLaunchItem,
   onEditItem,
   onRemoveItem,
@@ -85,37 +98,97 @@ export const BottomQueueAndEffects: React.FC<BottomQueueAndEffectsProps> = ({
             </div>
           </div>
 
-          {/* Barra compacta de efectos rápidos */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <span style={{ fontSize: '14px', fontWeight: 800, color: '#D4DCE8', marginRight: '2px' }}>
-              EFECTOS:
+          {/* Barra profesional de efectos SFX en RAM (.WAV) + Volumen SFX + Carpeta externa */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '13px', fontWeight: 900, color: '#F3D285', marginRight: '2px' }}>
+              SFX:
             </span>
             <button
               type="button"
               className="btn btn-dark btn-compact"
               onClick={onTriggerApplause}
-              title="Reproducir efecto de Aplausos (6s)"
+              title="Reproducir Aplausos aleatorio desde sfx/applause (Atajo: F1)"
             >
               <Sparkles size={15} color="#F3D285" />
-              Aplausos
+              Aplausos (F1)
             </button>
             <button
               type="button"
               className="btn btn-dark btn-compact"
               onClick={onTriggerCheers}
-              title="Reproducir efecto de Ovaciones y Vítores"
+              title="Reproducir Ovación aleatoria desde sfx/ovation (Atajo: F2)"
             >
               <PartyPopper size={15} color="#F3D285" />
-              Ovaciones
+              Ovación (F2)
             </button>
             <button
               type="button"
               className="btn btn-dark btn-compact"
               onClick={onTriggerLaughter}
-              title="Reproducir efecto de Risas de sala"
+              title="Reproducir Risas aleatorias desde sfx/laughs (Atajo: F3)"
             >
               <Smile size={15} color="#F3D285" />
-              Risas
+              Risas (F3)
+            </button>
+
+            {isSfxPlaying && (
+              <button
+                type="button"
+                className="btn btn-danger btn-compact"
+                onClick={onStopSfx}
+                title="Detener efecto actual con fade-out suave (400 ms)"
+                style={{ padding: '0 8px' }}
+              >
+                <Square size={13} fill="currentColor" />
+                Cortar
+              </button>
+            )}
+
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                backgroundColor: 'rgba(11, 16, 24, 0.72)',
+                border: '1px solid rgba(201, 160, 80, 0.4)',
+                borderRadius: '8px',
+                padding: '3px 8px',
+                marginLeft: '2px',
+              }}
+              title="Volumen independiente de Efectos de Sonido (SFX)"
+            >
+              <Volume2 size={14} color="#26F2E2" />
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={sfxVolume}
+                onChange={(e) => onChangeSfxVolume(Number(e.target.value))}
+                style={{ width: '78px' }}
+                aria-label="Volumen de efectos SFX"
+              />
+              <span
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '12px',
+                  fontWeight: 800,
+                  minWidth: '34px',
+                  textAlign: 'right',
+                  color: '#F3EFE6',
+                }}
+              >
+                {sfxVolume}%
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-dark btn-compact"
+              onClick={onOpenSfxFolder}
+              title="Abrir carpeta externa sfx/ en el Explorador para añadir o reemplazar archivos .wav"
+              style={{ padding: '0 8px' }}
+            >
+              <FolderOpen size={15} color="#26F2E2" />
             </button>
           </div>
         </div>
@@ -137,7 +210,7 @@ export const BottomQueueAndEffects: React.FC<BottomQueueAndEffectsProps> = ({
                   textAlign: 'center',
                 }}
               >
-                La Cola está vacía. Pulsa &quot;Abrir Catálogo / Buscar&quot; (F2) para agregar cantantes.
+                La Cola está vacía. Pulsa &quot;Abrir Catálogo / Buscar&quot; (F4 o Ctrl+B) para agregar cantantes.
               </div>
             ) : (
               <table className="katakana-table">

@@ -37,12 +37,7 @@ import { EditSongModal } from './components/EditSongModal.js';
 import { QuickMessageModal } from './components/QuickMessageModal.js';
 import { EditQueueItemModal } from './components/EditQueueItemModal.js';
 import { SetupWizardModal } from './components/SetupWizardModal.js';
-import {
-  playApplause,
-  playCheers,
-  playLaughter,
-  stopAllEffects,
-} from './utils/sound-effects.js';
+import { sfxManager } from './utils/sfx-manager.js';
 import { cleanDisplayTitle } from './utils/title-cleaner.js';
 
 const DEFAULT_VOLUMES: VolumesStoreDTO = {
@@ -201,6 +196,14 @@ export const App: React.FC = () => {
     broadcastOverlayState({ isApplauseActive, playbackSpeed });
   }, [isApplauseActive, playbackSpeed, broadcastOverlayState]);
 
+  useEffect(() => {
+    sfxManager.setVolume(applauseVolume);
+  }, [applauseVolume]);
+
+  useEffect(() => {
+    sfxManager.setMasterState(masterVolume, masterMuted);
+  }, [masterVolume, masterMuted]);
+
   const clearCountdownTimer = useCallback(() => {
     if (countdownTimerRef.current) {
       clearInterval(countdownTimerRef.current);
@@ -266,10 +269,20 @@ export const App: React.FC = () => {
           setAmbientVolume(v.ambientVolume);
           setMasterVolume(v.masterVolume);
           setApplauseVolume(v.applauseVolume);
+          sfxManager.setVolume(v.applauseVolume);
+          sfxManager.setMasterState(
+            v.masterVolume,
+            Boolean(settingsRes.success && settingsRes.data?.masterMuted),
+          );
           setAutoKaraokeEnabled(true);
           setAutoKaraokeDelaySec(v.autoKaraokeDelaySec > 0 ? v.autoKaraokeDelaySec : 20);
           hasCustomBg = Boolean(v.publicBackgroundPath);
         }
+
+        // Precargar todos los efectos .wav de la carpeta externa sfx/ en memoria RAM (latencia 0 ms)
+        sfxManager.init().catch((err) => {
+          console.warn('Error precargando efectos SFX:', err);
+        });
 
         // Estado inicial 100% limpio: sin sesión cargada, cola vacía y sin reproducción
         setCurrentSession(null);
@@ -345,7 +358,7 @@ export const App: React.FC = () => {
     init();
     return () => {
       clearCountdownTimer();
-      stopAllEffects();
+      sfxManager.dispose();
     };
   }, [clearCountdownTimer, showNotice]);
 
@@ -357,7 +370,7 @@ export const App: React.FC = () => {
     if (!window.karaokeAPI) return null;
 
     clearCountdownTimer();
-    stopAllEffects();
+    sfxManager.stopAll(400);
     setIsApplauseActive(false);
     setIsAnyEffectActive(false);
     setKaraokeStopSignal((n) => n + 1);
@@ -400,7 +413,7 @@ export const App: React.FC = () => {
   const handleCloseSession = useCallback(async () => {
     if (!window.karaokeAPI) return;
     clearCountdownTimer();
-    stopAllEffects();
+    sfxManager.stopAll(400);
     setIsApplauseActive(false);
     setIsAnyEffectActive(false);
     setAmbientForceStopSignal((n) => n + 1);
@@ -462,8 +475,8 @@ export const App: React.FC = () => {
       if (!window.karaokeAPI) return;
       clearCountdownTimer();
 
-      // 1. Detener por completo MP3 de ambiente y cualquier efecto para que suene solo el Karaoke
-      stopAllEffects();
+      // 1. Detener por completo MP3 de ambiente y cualquier efecto (fade-out suave) para que suene solo el Karaoke
+      sfxManager.stopAll(400);
       setIsApplauseActive(false);
       setIsAnyEffectActive(false);
       setAmbientForceStopSignal((n) => n + 1);
@@ -621,10 +634,9 @@ export const App: React.FC = () => {
 
   // Al terminar un Karaoke de forma natural:
   // 1) Marcar canción como completada y limpiar vídeo de karaoke
-  // 2) Hacer sonar de inmediato la Música de Ambiente MP3
-  // 3) Si hay siguiente canción en la Cola: mostrar el aviso de la siguiente canción + conteo regresivo
-  //    en la pantalla miniatura y en la pantalla pública usando el fondo general.
-  // 4) Si no hay más canciones en la Cola: mostrar "Solicita tu canción" usando el fondo general.
+  // 2) Disparar automáticamente `applause` (.wav aleatorio en RAM sin repetición, sin MP3 superpuesto)
+  // 3) Al terminar el aplauso, pasar de forma estrictamente secuencial (SIN crossfade) a la Música de Ambiente MP3
+  //    y mostrar el aviso + conteo regresivo de la siguiente canción en cola (o "Solicita tu canción").
   const handleNativeTrackEnded = useCallback(
     async (finishedTrack: PlayerPrepareResult) => {
       if (!window.karaokeAPI) return;
@@ -638,30 +650,37 @@ export const App: React.FC = () => {
       setPlaybackState('ENDED');
       playbackStateRef.current = 'ENDED';
 
-      let updatedQueue: QueueItemDTO[] = queueRef.current;
       if (currentSessionRef.current) {
-        updatedQueue = await refreshQueue(currentSessionRef.current.id);
+        await refreshQueue(currentSessionRef.current.id);
       }
 
-      // 2) Activar de inmediato la Música de Ambiente MP3
-      setAmbientAutoStartSignal((n) => n + 1);
+      // 2) Disparar Aplausos desde sfx/applause en solitario (sin música de ambiente encima)
+      setIsApplauseActive(true);
+      setIsAnyEffectActive(true);
+      showNotice(`👏 ¡Aplausos para ${finishedSinger} — ${finishedTitle}!`);
 
-      // 3) Comprobar si hay siguiente canción en la Cola
-      const nextFromQueue = getNextPendingQueueItem(updatedQueue, finishedTrack.queueItemId);
-      if (nextFromQueue && autoKaraokeEnabledRef.current) {
-        startKaraokeCountdown(nextFromQueue);
-      } else {
-        broadcastOverlayState({
-          sessionActive: true,
-          mode: 'REQUEST_SONG',
-          countdownSec: null,
-          singerName: null,
-          songTitle: null,
-        });
-        showNotice(
-          `Finalizó ${finishedSinger} — ${finishedTitle}. Música de ambiente sonando ("Solicita tu canción").`,
-        );
-      }
+      sfxManager.play('applause', () => {
+        // 3) Cuando finaliza el aplauso, activar música de ambiente de forma estrictamente secuencial (sin crossfade)
+        setIsApplauseActive(false);
+        setIsAnyEffectActive(false);
+        setAmbientAutoStartSignal((n) => n + 1);
+
+        const nextFromQueue = getNextPendingQueueItem(queueRef.current, finishedTrack.queueItemId);
+        if (nextFromQueue && autoKaraokeEnabledRef.current) {
+          startKaraokeCountdown(nextFromQueue);
+        } else {
+          broadcastOverlayState({
+            sessionActive: Boolean(currentSessionRef.current),
+            mode: currentSessionRef.current ? 'REQUEST_SONG' : 'IDLE',
+            countdownSec: null,
+            singerName: null,
+            songTitle: null,
+          });
+          showNotice(
+            `Finalizó ${finishedSinger} — ${finishedTitle}. Música de ambiente sonando ("Solicita tu canción").`,
+          );
+        }
+      });
     },
     [broadcastOverlayState, getNextPendingQueueItem, showNotice, startKaraokeCountdown],
   );
@@ -685,7 +704,7 @@ export const App: React.FC = () => {
     }
 
     clearCountdownTimer();
-    stopAllEffects();
+    sfxManager.stopAll(400);
     setIsApplauseActive(false);
     setIsAnyEffectActive(false);
     setAmbientForceStopSignal((n) => n + 1);
@@ -728,7 +747,7 @@ export const App: React.FC = () => {
     // Si el karaoke actual está en pausa, reanudarlo
     if (preparedTrackRef.current && playbackStateRef.current === 'PAUSED') {
       clearCountdownTimer();
-      stopAllEffects();
+      sfxManager.stopAll(400);
       setIsApplauseActive(false);
       setIsAnyEffectActive(false);
       setAmbientForceStopSignal((n) => n + 1);
@@ -760,7 +779,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    showNotice('No hay turnos en la Cola. Abre el Catálogo (F2) para agregar una canción.');
+    showNotice('No hay turnos en la Cola. Abre el Catálogo (F4 o Ctrl+B) para agregar una canción.');
   }, [
     clearCountdownTimer,
     countdownRemainingSec,
@@ -783,7 +802,7 @@ export const App: React.FC = () => {
       await window.karaokeAPI.sendPlayerCommand({ command: 'PAUSE' });
       showNotice('Karaoke en pausa.');
     } else {
-      stopAllEffects();
+      sfxManager.stopAll(400);
       setIsApplauseActive(false);
       setIsAnyEffectActive(false);
       setAmbientForceStopSignal((n) => n + 1);
@@ -799,7 +818,7 @@ export const App: React.FC = () => {
   const handleStopKaraoke = useCallback(async () => {
     if (!window.karaokeAPI) return;
     clearCountdownTimer();
-    stopAllEffects();
+    sfxManager.stopAll(400);
     setIsApplauseActive(false);
     setIsAnyEffectActive(false);
     setKaraokeStopSignal((n) => n + 1);
@@ -832,7 +851,7 @@ export const App: React.FC = () => {
 
   const handleEmergencyStop = useCallback(async () => {
     clearCountdownTimer();
-    stopAllEffects();
+    sfxManager.stopAll(0);
     setIsApplauseActive(false);
     setIsAnyEffectActive(false);
     setAmbientForceStopSignal((n) => n + 1);
@@ -855,10 +874,85 @@ export const App: React.FC = () => {
     showNotice('¡PARADA DE EMERGENCIA! Todo el audio y vídeo ha sido cortado.', 'error');
   }, [broadcastOverlayState, clearCountdownTimer, showNotice]);
 
-  // Atajos globales: F2 / Ctrl+B -> Abrir Catálogo, Espacio -> Play/Pausa, Esc / F12 -> Parada de Emergencia
+  // Efectos rápidos manuales de latencia 0 ms desde RAM (sfx/{applause,ovation,laughs})
+  const triggerManualApplause = useCallback(() => {
+    setIsAnyEffectActive(true);
+    setIsApplauseActive(true);
+    const { playedFile } = sfxManager.play('applause', () => {
+      setIsApplauseActive(false);
+      setIsAnyEffectActive(false);
+    });
+    showNotice(
+      playedFile
+        ? `👏 SFX Aplausos (F1): ${playedFile}`
+        : '👏 SFX: Aplausos en sala (F1).',
+    );
+  }, [showNotice]);
+
+  const triggerManualCheers = useCallback(() => {
+    setIsApplauseActive(false);
+    setIsAnyEffectActive(true);
+    const { playedFile } = sfxManager.play('ovation', () => {
+      setIsAnyEffectActive(false);
+    });
+    showNotice(
+      playedFile
+        ? `🎉 SFX Ovación (F2): ${playedFile}`
+        : '🎉 SFX: Ovación en sala (F2).',
+    );
+  }, [showNotice]);
+
+  const triggerManualLaughter = useCallback(() => {
+    setIsApplauseActive(false);
+    setIsAnyEffectActive(true);
+    const { playedFile } = sfxManager.play('laughs', () => {
+      setIsAnyEffectActive(false);
+    });
+    showNotice(
+      playedFile
+        ? `😂 SFX Risas (F3): ${playedFile}`
+        : '😂 SFX: Risas en sala (F3).',
+    );
+  }, [showNotice]);
+
+  const handleStopSfx = useCallback(() => {
+    sfxManager.stopAll(400);
+    setIsApplauseActive(false);
+    setIsAnyEffectActive(false);
+    showNotice('Efecto SFX detenido con fade-out suave.');
+  }, [showNotice]);
+
+  const handleOpenSfxFolder = useCallback(async () => {
+    const res = await window.karaokeAPI?.openSfxFolder();
+    if (res?.success) {
+      showNotice(`Carpeta SFX abierta: ${res.data.path}`);
+    }
+  }, [showNotice]);
+
+  // Atajos globales en fase de captura:
+  // F1 -> Aplausos | F2 -> Ovación | F3 -> Risas (funcionan siempre sin importar dónde esté el foco)
+  // F4 / Ctrl+B -> Abrir Catálogo | Espacio -> Play/Pausa | Esc / F12 -> Parada de Emergencia
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'F2' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b')) {
+      if (e.code === 'F1') {
+        e.preventDefault();
+        triggerManualApplause();
+        return;
+      }
+
+      if (e.code === 'F2') {
+        e.preventDefault();
+        triggerManualCheers();
+        return;
+      }
+
+      if (e.code === 'F3') {
+        e.preventDefault();
+        triggerManualLaughter();
+        return;
+      }
+
+      if (e.code === 'F4' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b')) {
         e.preventDefault();
         setIsCatalogModalOpen((open) => !open);
         return;
@@ -901,8 +995,8 @@ export const App: React.FC = () => {
       }
     };
 
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
     editingQueueItem,
     editingSong,
@@ -912,6 +1006,9 @@ export const App: React.FC = () => {
     isFolderManagerOpen,
     isQuickMessageOpen,
     isSettingsOpen,
+    triggerManualApplause,
+    triggerManualCheers,
+    triggerManualLaughter,
   ]);
 
   // Volúmenes memorizados (volumes.json)
@@ -1095,7 +1192,7 @@ export const App: React.FC = () => {
     }
     if (preparedTrack?.queueItemId === item.id || item.status === 'PLAYING') {
       clearCountdownTimer();
-      stopAllEffects();
+      sfxManager.stopAll(400);
       setIsApplauseActive(false);
       setIsAnyEffectActive(false);
       setKaraokeStopSignal((n) => n + 1);
@@ -1133,32 +1230,6 @@ export const App: React.FC = () => {
     } else {
       showNotice(res.error.message, 'error');
     }
-  };
-
-  // Efectos rápidos manuales (respetando volumen memorizado de aplausos)
-  const getEffectGain = () =>
-    masterMuted ? 0 : Math.max(0, Math.min(1, (applauseVolume / 100) * (masterVolume / 100)));
-
-  const triggerManualApplause = () => {
-    setIsAnyEffectActive(true);
-    setIsApplauseActive(true);
-    showNotice('👏 Efecto: Aplausos en sala.');
-    playApplause(6000, getEffectGain(), () => {
-      setIsApplauseActive(false);
-      setIsAnyEffectActive(false);
-    });
-  };
-
-  const triggerManualCheers = () => {
-    setIsAnyEffectActive(true);
-    showNotice('🎉 Efecto: Ovaciones.');
-    playCheers(getEffectGain(), () => setIsAnyEffectActive(false));
-  };
-
-  const triggerManualLaughter = () => {
-    setIsAnyEffectActive(true);
-    showNotice('😂 Efecto: Risas.');
-    playLaughter(getEffectGain(), () => setIsAnyEffectActive(false));
   };
 
   // Gestión de carpetas y ajustes
@@ -1508,6 +1579,11 @@ export const App: React.FC = () => {
         queue={queue}
         memorizedSongs={volumesStore.songs}
         defaultKaraokeVolume={volumesStore.karaokeDefaultVolume}
+        sfxVolume={applauseVolume}
+        isSfxPlaying={isAnyEffectActive}
+        onChangeSfxVolume={handleApplauseVolumeChange}
+        onStopSfx={handleStopSfx}
+        onOpenSfxFolder={handleOpenSfxFolder}
         onLaunchItem={handleLaunchQueueItem}
         onEditItem={(item) => setEditingQueueItem(item)}
         onRemoveItem={handleRemoveQueueItem}

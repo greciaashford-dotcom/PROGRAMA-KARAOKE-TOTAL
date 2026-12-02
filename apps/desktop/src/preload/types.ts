@@ -41,6 +41,21 @@ export interface VolumesStoreDTO {
   publicBackgroundPath: string | null;
 }
 
+export type SfxCategory = 'applause' | 'ovation' | 'laughs';
+
+export interface SfxFileEntryDTO {
+  name: string;
+  category: SfxCategory;
+  url: string;
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export interface SfxManifestDTO {
+  rootPath: string;
+  categories: Record<SfxCategory, SfxFileEntryDTO[]>;
+}
+
 export interface PublicOverlayStateDTO {
   mode: 'IDLE' | 'REQUEST_SONG' | 'COUNTDOWN' | 'READY';
   sessionActive?: boolean;
@@ -148,6 +163,10 @@ export interface KaraokeAPI {
   getPublicWindowStatus: () => Promise<Result<{ isOpen: boolean }>>;
   rescuePublicWindow: () => Promise<Result<{ success: boolean; rescued: boolean }>>;
 
+  // Efectos de Sonido (SFX externos en disco)
+  scanSfx: () => Promise<Result<SfxManifestDTO>>;
+  openSfxFolder: () => Promise<Result<{ path: string }>>;
+
   // Suscripciones a eventos seguros
   onScanProgress: (callback: (payload: unknown) => void) => () => void;
   onQueueUpdated: (
@@ -156,6 +175,7 @@ export interface KaraokeAPI {
   onPlayerStateChanged: (callback: (snapshot: PlaybackSnapshotDTO) => void) => () => void;
   onMonitorsChanged: (callback: (payload: { monitors: DisplayInfo[] }) => void) => () => void;
   onPublicOverlayChanged: (callback: (overlay: PublicOverlayStateDTO) => void) => () => void;
+  onSfxUpdated: (callback: (manifest: SfxManifestDTO) => void) => () => void;
 }
 
 declare global {

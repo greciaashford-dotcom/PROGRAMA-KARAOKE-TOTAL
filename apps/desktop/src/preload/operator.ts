@@ -16,7 +16,12 @@ import type {
   AssignDisplaysDTO,
   DisplayInfo,
 } from '@karaoke/contracts';
-import type { KaraokeAPI, PublicOverlayStateDTO, VolumesStoreDTO } from './types.js';
+import type {
+  KaraokeAPI,
+  PublicOverlayStateDTO,
+  SfxManifestDTO,
+  VolumesStoreDTO,
+} from './types.js';
 
 // Constantes de canales IPC autocontenidas para compatibilidad estricta con sandbox: true en Electron
 const IPC_CHANNELS: typeof IpcChannelsType = {
@@ -74,11 +79,15 @@ const IPC_CHANNELS: typeof IpcChannelsType = {
   DISPLAY_TOGGLE_PUBLIC_WINDOW: 'display:togglePublicWindow',
   DISPLAY_GET_PUBLIC_WINDOW_STATUS: 'display:getPublicWindowStatus',
 
+  SFX_SCAN: 'sfx:scan',
+  SFX_OPEN_FOLDER: 'sfx:openFolder',
+
   EVENT_SCAN_PROGRESS: 'event:library:scanProgress',
   EVENT_QUEUE_UPDATED: 'event:queue:updated',
   EVENT_PLAYER_STATE_CHANGED: 'event:player:stateChanged',
   EVENT_MONITORS_CHANGED: 'event:display:monitorsChanged',
   EVENT_PUBLIC_OVERLAY_CHANGED: 'event:public:overlayChanged',
+  EVENT_SFX_UPDATED: 'event:sfx:updated',
 };
 
 const api: KaraokeAPI = {
@@ -182,6 +191,10 @@ const api: KaraokeAPI = {
   rescuePublicWindow: () =>
     ipcRenderer.invoke(IPC_CHANNELS.DISPLAY_RESCUE_PUBLIC_WINDOW),
 
+  // Efectos de Sonido (SFX externos en disco)
+  scanSfx: () => ipcRenderer.invoke(IPC_CHANNELS.SFX_SCAN),
+  openSfxFolder: () => ipcRenderer.invoke(IPC_CHANNELS.SFX_OPEN_FOLDER),
+
   // Suscripciones a eventos seguros
   onScanProgress: (callback: (payload: unknown) => void) => {
     const handler = (_event: IpcRendererEvent, payload: unknown) => callback(payload);
@@ -221,6 +234,14 @@ const api: KaraokeAPI = {
     ipcRenderer.on(IPC_CHANNELS.EVENT_PUBLIC_OVERLAY_CHANGED, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.EVENT_PUBLIC_OVERLAY_CHANGED, handler);
+    };
+  },
+
+  onSfxUpdated: (callback: (manifest: SfxManifestDTO) => void) => {
+    const handler = (_event: IpcRendererEvent, payload: SfxManifestDTO) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.EVENT_SFX_UPDATED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.EVENT_SFX_UPDATED, handler);
     };
   },
 };

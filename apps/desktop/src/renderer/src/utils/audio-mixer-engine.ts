@@ -253,7 +253,39 @@ class RealAudioMeterEngine {
   private attachedMap = new WeakMap<HTMLMediaElement, AttachedChannelNodes>();
   private karaokeNodes: AttachedChannelNodes | null = null;
   private ambientNodes: AttachedChannelNodes | null = null;
+  private sfxInputNode: GainNode | null = null;
+  private sfxAnalyserL: AnalyserNode | null = null;
+  private sfxAnalyserR: AnalyserNode | null = null;
+  private sfxBufferL: Uint8Array<ArrayBuffer> | null = null;
+  private sfxBufferR: Uint8Array<ArrayBuffer> | null = null;
   private currentKaraokeSemitones = 0;
+
+  public getAudioContext(): AudioContext | null {
+    return this.ensureContext();
+  }
+
+  public getSfxDestinationNode(): AudioNode | null {
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+    if (!this.sfxInputNode) {
+      this.sfxInputNode = ctx.createGain();
+      const splitter = ctx.createChannelSplitter(2);
+      this.sfxAnalyserL = ctx.createAnalyser();
+      this.sfxAnalyserR = ctx.createAnalyser();
+      this.sfxAnalyserL.fftSize = 256;
+      this.sfxAnalyserL.smoothingTimeConstant = 0.6;
+      this.sfxAnalyserR.fftSize = 256;
+      this.sfxAnalyserR.smoothingTimeConstant = 0.6;
+      this.sfxBufferL = new Uint8Array(new ArrayBuffer(this.sfxAnalyserL.fftSize));
+      this.sfxBufferR = new Uint8Array(new ArrayBuffer(this.sfxAnalyserR.fftSize));
+
+      this.sfxInputNode.connect(ctx.destination);
+      this.sfxInputNode.connect(splitter);
+      splitter.connect(this.sfxAnalyserL, 0);
+      splitter.connect(this.sfxAnalyserR, 1);
+    }
+    return this.sfxInputNode;
+  }
 
   private ensureContext(): AudioContext | null {
     try {
@@ -391,9 +423,16 @@ class RealAudioMeterEngine {
   public sampleLevels(): MixerMeterSnapshot {
     const karaoke = this.readNodeLevels(this.karaokeNodes);
     const ambient = this.readNodeLevels(this.ambientNodes);
+    let sfxL = 0;
+    let sfxR = 0;
+    if (this.sfxAnalyserL && this.sfxAnalyserR && this.sfxBufferL && this.sfxBufferR) {
+      sfxL = this.computeRmsLevel(this.sfxAnalyserL, this.sfxBufferL);
+      sfxR = this.computeRmsLevel(this.sfxAnalyserR, this.sfxBufferR);
+      if (sfxR === 0 && sfxL > 0) sfxR = sfxL;
+    }
     const master: StereoLevel = {
-      left: Math.min(100, Math.round(Math.hypot(karaoke.left, ambient.left))),
-      right: Math.min(100, Math.round(Math.hypot(karaoke.right, ambient.right))),
+      left: Math.min(100, Math.round(Math.hypot(karaoke.left, ambient.left, sfxL))),
+      right: Math.min(100, Math.round(Math.hypot(karaoke.right, ambient.right, sfxR))),
     };
     return { karaoke, ambient, master };
   }

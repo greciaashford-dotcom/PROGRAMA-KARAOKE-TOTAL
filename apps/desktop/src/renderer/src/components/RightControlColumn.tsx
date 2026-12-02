@@ -113,7 +113,7 @@ export const RightControlColumn: React.FC<RightControlColumnProps> = ({
             justifyContent: 'center',
             padding: '8px 14px',
           }}
-          title="Abrir Catálogo de Canciones en ventana emergente (F2 / Ctrl+B)"
+          title="Abrir Catálogo de Canciones en ventana emergente (F4 / Ctrl+B)"
         >
           <Search size={22} strokeWidth={2.7} />
           <span>Abrir Catálogo / Buscar</span>
@@ -420,10 +420,10 @@ export const RightControlColumn: React.FC<RightControlColumnProps> = ({
             </span>
           </div>
 
-          {/* Aplausos / Efectos memorizado */}
+          {/* Volumen SFX / Aplausos memorizado */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <span style={{ fontSize: '12px', fontWeight: 800, minWidth: '86px', color: '#D4DCE8' }}>
-              APLAUSOS
+              VOL. SFX
             </span>
             <input
               type="range"

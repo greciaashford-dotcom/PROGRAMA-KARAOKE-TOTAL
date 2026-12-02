@@ -6,6 +6,7 @@ import { MediaRepository } from '@karaoke/database';
 import { assertSafePath, PathSecurityError } from '@karaoke/media-indexer';
 import { parseByteRange, getMimeType } from '@karaoke/media-engine';
 import { resolvePlayableSource } from './transcoder.js';
+import { resolveSfxRootDir } from '../ipc/sfx-handlers.js';
 import { VolumesStore } from '../storage/volumes-store.js';
 
 const IMAGE_MIME_MAP: Record<string, string> = {
@@ -45,6 +46,55 @@ export function registerMediaProtocol(
           status: 200,
           headers: {
             'Content-Type': imgMime,
+            'Cache-Control': 'no-cache',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      }
+
+      // Servir archivos de efectos de sonido (SFX) desde carpeta externa sfx/{applause,ovation,laughs}
+      if (url.hostname === 'sfx') {
+        const segments = url.pathname
+          .replace(/^\/+/, '')
+          .split('/')
+          .filter(Boolean);
+        if (segments.length < 2) {
+          return new Response('Ruta SFX inválida', { status: 400 });
+        }
+        const category = segments[0]!.toLowerCase();
+        if (category !== 'applause' && category !== 'ovation' && category !== 'laughs') {
+          return new Response('Categoría SFX no permitida', { status: 403 });
+        }
+        const rawFilename = decodeURIComponent(segments.slice(1).join('/'));
+        const sfxRoot = resolveSfxRootDir();
+        const categoryDir = path.join(sfxRoot, category);
+        const candidatePath = path.join(categoryDir, rawFilename);
+
+        let safeSfxPath: string;
+        try {
+          safeSfxPath = await assertSafePath(categoryDir, candidatePath);
+        } catch {
+          return new Response('Acceso SFX prohibido', { status: 403 });
+        }
+
+        if (!fs.existsSync(safeSfxPath)) {
+          return new Response('Archivo SFX no encontrado', { status: 404 });
+        }
+
+        const sfxExt = path.extname(safeSfxPath).toLowerCase();
+        const sfxMime =
+          sfxExt === '.wav'
+            ? 'audio/wav'
+            : sfxExt === '.ogg'
+              ? 'audio/ogg'
+              : 'audio/mpeg';
+        const sfxBytes = await fsp.readFile(safeSfxPath);
+
+        return new Response(new Uint8Array(sfxBytes), {
+          status: 200,
+          headers: {
+            'Content-Type': sfxMime,
+            'Content-Length': String(sfxBytes.byteLength),
             'Cache-Control': 'no-cache',
             'Access-Control-Allow-Origin': '*',
           },

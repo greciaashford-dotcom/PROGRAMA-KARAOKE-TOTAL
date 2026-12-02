@@ -15,6 +15,7 @@ import { MediaFolderWatcher } from '@karaoke/media-indexer';
 import { Database as DatabaseInstance } from 'better-sqlite3';
 import { registerAllIpcHandlers } from './ipc/index.js';
 import { syncFolderIncremental } from './ipc/library-handlers.js';
+import { closeSfxWatcher } from './ipc/sfx-handlers.js';
 import { registerMediaProtocol } from './protocols/media-protocol.js';
 import { VolumesStore } from './storage/volumes-store.js';
 import { createOperatorWindow } from './windows/operator-window.js';
@@ -172,6 +173,7 @@ export class AppLifecycle {
 
   public cleanup(): void {
     this.watcher.closeAll();
+    closeSfxWatcher();
 
     if (this.publicWindow && !this.publicWindow.isDestroyed()) {
       try {
