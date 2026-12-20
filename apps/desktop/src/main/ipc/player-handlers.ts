@@ -14,6 +14,7 @@ import {
 } from '@karaoke/database';
 import { assertSafePath } from '@karaoke/media-indexer';
 import { prewarmPlayableFile } from '../protocols/transcoder.js';
+import type { MasterSyncPacketDTO } from '../../preload/types.js';
 
 export function registerPlayerHandlers(
   playbackRepo: PlaybackRepository,
@@ -24,11 +25,16 @@ export function registerPlayerHandlers(
   let livePositionMs = 0;
   let liveDurationMs = 0;
   let seekSeq = 0;
+  let latestMasterSync: MasterSyncPacketDTO | null = null;
 
-  const broadcast = (channel: string, data: unknown) => {
+  const broadcast = (channel: string, data: unknown, excludeSenderId?: number) => {
     const windows = getAllWindows();
     for (const win of windows) {
-      if (win && !win.isDestroyed()) {
+      if (
+        win &&
+        !win.isDestroyed() &&
+        (excludeSenderId === undefined || win.webContents.id !== excludeSenderId)
+      ) {
         win.webContents.send(channel, data);
       }
     }
@@ -347,6 +353,7 @@ export function registerPlayerHandlers(
 
         case 'STOP': {
           livePositionMs = 0;
+          latestMasterSync = null;
           if (currentState.queueItemId && currentState.sessionId) {
             try {
               const items = queueRepo.getQueueForSession(currentState.sessionId);
@@ -419,6 +426,8 @@ export function registerPlayerHandlers(
       }
 
       const snapshot = playbackRepo.emergencyStop();
+      livePositionMs = 0;
+      latestMasterSync = null;
       broadcast(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, snapshot);
       return ok(snapshot);
     } catch (error: unknown) {
@@ -444,6 +453,7 @@ export function registerPlayerHandlers(
         }
 
         livePositionMs = 0;
+        latestMasterSync = null;
         const snapshot = playbackRepo.updatePlaybackState({
           state: 'ENDED',
           positionMs: 0,
@@ -474,4 +484,52 @@ export function registerPlayerHandlers(
       });
     },
   );
+
+  // 7. Sincronización directa Maestro (Monitor Central) -> Esclavo (Pantalla Pública) en memoria RAM
+  ipcMain.handle(
+    IPC_CHANNELS.PLAYER_MASTER_SYNC,
+    async (event, packet: MasterSyncPacketDTO) => {
+      if (!packet || typeof packet !== 'object') {
+        return ok(undefined);
+      }
+      const safeCurrentTimeSec =
+        Number.isFinite(packet.currentTimeSec) && packet.currentTimeSec >= 0
+          ? packet.currentTimeSec
+          : 0;
+      const safeDurationSec =
+        Number.isFinite(packet.durationSec) && packet.durationSec > 0 ? packet.durationSec : 0;
+      const safePlaybackRate =
+        Number.isFinite(packet.playbackRate) && packet.playbackRate > 0 ? packet.playbackRate : 1;
+
+      const normalized: MasterSyncPacketDTO = {
+        mediaUrl: packet.mediaUrl ?? null,
+        mediaAssetId: packet.mediaAssetId ?? null,
+        playbackState: packet.playbackState,
+        isPlaying: Boolean(packet.isPlaying),
+        currentTimeSec: safeCurrentTimeSec,
+        durationSec: safeDurationSec,
+        playbackRate: safePlaybackRate,
+        sentAtEpochMs:
+          Number.isFinite(packet.sentAtEpochMs) && packet.sentAtEpochMs > 0
+            ? packet.sentAtEpochMs
+            : Date.now(),
+        forceSeek: Boolean(packet.forceSeek),
+      };
+
+      latestMasterSync = normalized;
+      livePositionMs = Math.round(safeCurrentTimeSec * 1000);
+      if (safeDurationSec > 0) {
+        liveDurationMs = Math.round(safeDurationSec * 1000);
+      }
+
+      broadcast(IPC_CHANNELS.EVENT_PLAYER_MASTER_SYNC, normalized, event.sender.id);
+      return ok(undefined);
+    },
+  );
+
+  // 8. Solicitud inmediata de sincronización cuando se abre/monta la Pantalla Pública
+  ipcMain.handle(IPC_CHANNELS.PUBLIC_REQUEST_SYNC, async (event) => {
+    broadcast(IPC_CHANNELS.EVENT_PUBLIC_SYNC_REQUESTED, undefined, event.sender.id);
+    return ok(latestMasterSync);
+  });
 }

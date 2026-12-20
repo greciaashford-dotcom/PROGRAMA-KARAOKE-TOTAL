@@ -63,6 +63,19 @@ const AUDIO_ONLY_EXTENSIONS = new Set([
   '.flac',
 ]);
 
+function readSafeVideoDurationMs(
+  video: HTMLVideoElement | null,
+  fallbackTrackDurationMs: number,
+): number {
+  if (video && Number.isFinite(video.duration) && video.duration > 0) {
+    return Math.round(video.duration * 1000);
+  }
+  if (Number.isFinite(fallbackTrackDurationMs) && fallbackTrackDurationMs > 0) {
+    return Math.round(fallbackTrackDurationMs);
+  }
+  return 0;
+}
+
 export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
   isSessionActive,
   onStartSession,
@@ -94,6 +107,11 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playbackStateRef = useRef<PlaybackStatus>(playbackState);
+  const preparedTrackRef = useRef<PlayerPrepareResult | null>(preparedTrack);
+  const playbackSpeedRef = useRef<number>(playbackSpeed);
+  const durationMsRef = useRef<number>(0);
+  const isSeekingRef = useRef<boolean>(false);
+  const seekDraftMsRef = useRef<number>(0);
   const lastReportedTimeRef = useRef<number>(0);
   const introTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -105,6 +123,91 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
   useEffect(() => {
     playbackStateRef.current = playbackState;
   }, [playbackState]);
+
+  useEffect(() => {
+    preparedTrackRef.current = preparedTrack;
+  }, [preparedTrack]);
+
+  useEffect(() => {
+    playbackSpeedRef.current = playbackSpeed;
+  }, [playbackSpeed]);
+
+  useEffect(() => {
+    durationMsRef.current = durationMs;
+  }, [durationMs]);
+
+  const syncDurationFromVideo = useCallback(() => {
+    const fallback = durationMsRef.current || preparedTrackRef.current?.durationMs || 0;
+    const safeDurMs = readSafeVideoDurationMs(videoRef.current, fallback);
+    if (safeDurMs > 0 && safeDurMs !== durationMsRef.current) {
+      durationMsRef.current = safeDurMs;
+      setDurationMs(safeDurMs);
+    }
+    return safeDurMs;
+  }, []);
+
+  const emitMasterSync = useCallback((forceSeek = false, overrideTimeSec?: number) => {
+    if (!window.karaokeAPI?.sendMasterSync) return;
+    const track = preparedTrackRef.current;
+    const video = videoRef.current;
+    const state = playbackStateRef.current;
+    const rate =
+      video && Number.isFinite(video.playbackRate) && video.playbackRate > 0
+        ? video.playbackRate
+        : playbackSpeedRef.current || 1;
+
+    if (!track) {
+      window.karaokeAPI
+        .sendMasterSync({
+          mediaUrl: null,
+          mediaAssetId: null,
+          playbackState: state,
+          isPlaying: false,
+          currentTimeSec: 0,
+          durationSec: 0,
+          playbackRate: rate,
+          sentAtEpochMs: Date.now(),
+          forceSeek,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const rawTimeSec =
+      overrideTimeSec !== undefined
+        ? overrideTimeSec
+        : video && Number.isFinite(video.currentTime) && video.currentTime >= 0
+          ? video.currentTime
+          : 0;
+    const safeDurMs = readSafeVideoDurationMs(
+      video,
+      durationMsRef.current || track.durationMs || 0,
+    );
+    const isPlaying =
+      state === 'PLAYING' && (video ? !video.paused && !video.ended : true);
+
+    window.karaokeAPI
+      .sendMasterSync({
+        mediaUrl: track.mediaUrl,
+        mediaAssetId: track.mediaAssetId,
+        playbackState: state,
+        isPlaying,
+        currentTimeSec: Math.max(0, rawTimeSec),
+        durationSec: safeDurMs > 0 ? safeDurMs / 1000 : 0,
+        playbackRate: rate,
+        sentAtEpochMs: Date.now(),
+        forceSeek,
+      })
+      .catch(() => {});
+  }, []);
+
+  // Responder de inmediato cuando se abre/monta la Pantalla Pública
+  useEffect(() => {
+    if (!window.karaokeAPI?.onPublicSyncRequested) return;
+    return window.karaokeAPI.onPublicSyncRequested(() => {
+      emitMasterSync(true);
+    });
+  }, [emitMasterSync]);
 
   const getEffectiveVolume = useCallback(() => {
     if (karaokeMuted || masterMuted) return 0;
@@ -123,11 +226,16 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
         // Ignorar
       }
       lastReportedTimeRef.current = 0;
+      isSeekingRef.current = false;
+      seekDraftMsRef.current = 0;
+      durationMsRef.current = 0;
+      setIsSeeking(false);
       setCurrentTimeMs(0);
       setDurationMs(0);
       setShowIntroBanner(false);
+      emitMasterSync(true, 0);
     }
-  }, [stopSignal]);
+  }, [stopSignal, emitMasterSync]);
 
   // Cargar nueva pista en el monitor solo cuando cambia la pista preparada
   useEffect(() => {
@@ -136,8 +244,17 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
       introTimeoutRef.current = null;
     }
 
+    isSeekingRef.current = false;
+    seekDraftMsRef.current = 0;
+    setIsSeeking(false);
+
     if (preparedTrack) {
-      setDurationMs(preparedTrack.durationMs || 0);
+      const initialDurMs =
+        Number.isFinite(preparedTrack.durationMs) && preparedTrack.durationMs > 0
+          ? Math.round(preparedTrack.durationMs)
+          : 0;
+      durationMsRef.current = initialDurMs;
+      setDurationMs(initialDurMs);
       setCurrentTimeMs(0);
       lastReportedTimeRef.current = 0;
       setShowIntroBanner(true);
@@ -149,6 +266,7 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
         audioMixerEngine.registerKaraokeElement(videoRef.current);
         videoRef.current.currentTime = 0;
       }
+      emitMasterSync(true, 0);
     } else {
       if (videoRef.current) {
         videoRef.current.pause();
@@ -157,15 +275,17 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
         videoRef.current.load();
       }
       lastReportedTimeRef.current = 0;
+      durationMsRef.current = 0;
       setCurrentTimeMs(0);
       setDurationMs(0);
       setShowIntroBanner(false);
+      emitMasterSync(true, 0);
     }
 
     return () => {
       if (introTimeoutRef.current) clearTimeout(introTimeoutRef.current);
     };
-  }, [preparedTrack?.mediaUrl, preparedTrack?.queueItemId]);
+  }, [preparedTrack?.mediaUrl, preparedTrack?.queueItemId, emitMasterSync]);
 
   // Aplicar volumen, pitch y velocidad en tiempo real (audio limpio y directo, SIN crossfade)
   useEffect(() => {
@@ -187,11 +307,15 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
       videoRef.current.playbackRate = playbackSpeed;
       (videoRef.current as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
     }
-  }, [playbackSpeed, preparedTrack?.mediaUrl]);
+    emitMasterSync(true);
+  }, [playbackSpeed, preparedTrack?.mediaUrl, emitMasterSync]);
 
   // Sincronizar el elemento <video> únicamente con el estado maestro playbackState
   useEffect(() => {
-    if (!videoRef.current) return;
+    if (!videoRef.current) {
+      emitMasterSync(true);
+      return;
+    }
     if (preparedTrack && playbackState === 'PLAYING') {
       videoRef.current.volume = getEffectiveVolume();
       if (videoRef.current.paused) {
@@ -210,24 +334,82 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
         videoRef.current.pause();
       }
     }
-  }, [preparedTrack, playbackState, getEffectiveVolume]);
+    emitMasterSync(true);
+  }, [preparedTrack, playbackState, getEffectiveVolume, emitMasterSync]);
 
   const handleSeek = useCallback(
     async (newMs: number) => {
       if (!window.karaokeAPI) return;
-      const maxDur =
-        durationMs || (videoRef.current ? videoRef.current.duration * 1000 : 0) || 100000;
+      const safeDurMs = readSafeVideoDurationMs(
+        videoRef.current,
+        durationMsRef.current || preparedTrackRef.current?.durationMs || 0,
+      );
+      const currentPosMs =
+        videoRef.current && Number.isFinite(videoRef.current.currentTime)
+          ? Math.round(videoRef.current.currentTime * 1000)
+          : 0;
+      const maxDur = safeDurMs > 0 ? safeDurMs : Math.max(currentPosMs, newMs, 1000);
       const clamped = Math.max(0, Math.min(maxDur, newMs));
       setCurrentTimeMs(clamped);
       lastReportedTimeRef.current = clamped;
       if (videoRef.current) {
         videoRef.current.currentTime = clamped / 1000;
       }
+      emitMasterSync(true, clamped / 1000);
       await window.karaokeAPI.sendPlayerCommand({ command: 'SEEK', positionMs: clamped });
-      await window.karaokeAPI.updatePlayerProgress(clamped, durationMs).catch(() => {});
+      await window.karaokeAPI
+        .updatePlayerProgress(clamped, safeDurMs > 0 ? safeDurMs : undefined)
+        .catch(() => {});
     },
-    [durationMs],
+    [emitMasterSync],
   );
+
+  // Garantizar que isSeeking siempre se libere incluso si se suelta el ratón fuera del control
+  useEffect(() => {
+    if (!isSeeking) return;
+    const finishSeek = () => {
+      if (!isSeekingRef.current) return;
+      isSeekingRef.current = false;
+      setIsSeeking(false);
+      handleSeek(seekDraftMsRef.current);
+    };
+    window.addEventListener('pointerup', finishSeek);
+    window.addEventListener('pointercancel', finishSeek);
+    return () => {
+      window.removeEventListener('pointerup', finishSeek);
+      window.removeEventListener('pointercancel', finishSeek);
+    };
+  }, [isSeeking, handleSeek]);
+
+  // Sondeo continuo ligero (200 ms) para barra de progreso siempre viva y sync Maestro -> Pública (400 ms)
+  useEffect(() => {
+    if (!preparedTrack) return;
+    let tick = 0;
+    const id = setInterval(() => {
+      const video = videoRef.current;
+      if (!video) return;
+      tick += 1;
+
+      const safeDurMs = syncDurationFromVideo();
+
+      if (!isSeekingRef.current && Number.isFinite(video.currentTime) && video.currentTime >= 0) {
+        const ms = Math.round(video.currentTime * 1000);
+        setCurrentTimeMs((prev) => (Math.abs(prev - ms) >= 150 ? ms : prev));
+        if (Math.abs(ms - lastReportedTimeRef.current) >= 1000) {
+          lastReportedTimeRef.current = ms;
+          window.karaokeAPI
+            ?.updatePlayerProgress(ms, safeDurMs > 0 ? safeDurMs : undefined)
+            .catch(() => {});
+        }
+      }
+
+      if (tick % 2 === 0) {
+        emitMasterSync(false);
+      }
+    }, 200);
+
+    return () => clearInterval(id);
+  }, [preparedTrack?.mediaUrl, preparedTrack?.queueItemId, syncDurationFromVideo, emitMasterSync]);
 
   // Atajos de flechas para avanzar/retroceder 5s
   useEffect(() => {
@@ -265,6 +447,13 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
 
   const effectiveApplause = Boolean(isApplauseActive || publicOverlay.isApplauseActive);
   const effectiveSessionActive = Boolean(isSessionActive || publicOverlay.sessionActive);
+
+  const sliderMaxMs =
+    durationMs > 0 ? Math.max(durationMs, currentTimeMs) : Math.max(currentTimeMs + 30000, 1000);
+  const safeCurrentMs = Math.max(
+    0,
+    Math.min(sliderMaxMs, Number.isFinite(currentTimeMs) ? currentTimeMs : 0),
+  );
 
   return (
     <section className="katakana-panel" aria-label="Monitor de Karaoke y Controles">
@@ -384,22 +573,51 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
               src={preparedTrack.mediaUrl}
               playsInline
               onTimeUpdate={() => {
-                if (!videoRef.current || isSeeking) return;
+                if (!videoRef.current || isSeekingRef.current) return;
+                const safeDurMs = syncDurationFromVideo();
+                if (!Number.isFinite(videoRef.current.currentTime) || videoRef.current.currentTime < 0) {
+                  return;
+                }
                 const ms = Math.round(videoRef.current.currentTime * 1000);
-                // Actualizar UI solo cuando cambia el segundo visible para cero sobrecarga de re-render en vídeo
-                setCurrentTimeMs((prev) =>
-                  Math.floor(prev / 1000) !== Math.floor(ms / 1000) ? ms : prev,
-                );
+                setCurrentTimeMs((prev) => (Math.abs(prev - ms) >= 150 ? ms : prev));
                 if (Math.abs(ms - lastReportedTimeRef.current) >= 1000) {
                   lastReportedTimeRef.current = ms;
-                  window.karaokeAPI?.updatePlayerProgress(ms, durationMs).catch(() => {});
+                  window.karaokeAPI
+                    ?.updatePlayerProgress(ms, safeDurMs > 0 ? safeDurMs : undefined)
+                    .catch(() => {});
                 }
+              }}
+              onDurationChange={() => {
+                const safeDurMs = syncDurationFromVideo();
+                if (safeDurMs > 0) {
+                  window.karaokeAPI
+                    ?.updatePlayerProgress(lastReportedTimeRef.current, safeDurMs)
+                    .catch(() => {});
+                }
+              }}
+              onLoadedData={() => {
+                syncDurationFromVideo();
+              }}
+              onPlay={() => {
+                emitMasterSync(true);
+              }}
+              onPause={() => {
+                emitMasterSync(true);
+              }}
+              onRateChange={() => {
+                emitMasterSync(true);
               }}
               onSeeked={() => {
                 if (!videoRef.current) return;
-                const ms = Math.round(videoRef.current.currentTime * 1000);
+                const safeDurMs = syncDurationFromVideo();
+                const ms = Number.isFinite(videoRef.current.currentTime)
+                  ? Math.round(videoRef.current.currentTime * 1000)
+                  : 0;
                 lastReportedTimeRef.current = ms;
-                window.karaokeAPI?.updatePlayerProgress(ms, durationMs).catch(() => {});
+                emitMasterSync(true, ms / 1000);
+                window.karaokeAPI
+                  ?.updatePlayerProgress(ms, safeDurMs > 0 ? safeDurMs : undefined)
+                  .catch(() => {});
               }}
               onLoadedMetadata={() => {
                 if (videoRef.current) {
@@ -408,20 +626,23 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
                   videoRef.current.playbackRate = playbackSpeed;
                   (videoRef.current as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch =
                     true;
-                  if (Number.isFinite(videoRef.current.duration)) {
-                    const durMs = Math.round(videoRef.current.duration * 1000);
-                    setDurationMs(durMs);
-                    window.karaokeAPI?.updatePlayerProgress(0, durMs).catch(() => {});
+                  const safeDurMs = syncDurationFromVideo();
+                  if (safeDurMs > 0) {
+                    window.karaokeAPI
+                      ?.updatePlayerProgress(lastReportedTimeRef.current, safeDurMs)
+                      .catch(() => {});
                   }
                   if (playbackStateRef.current === 'PLAYING' && videoRef.current.paused) {
                     videoRef.current.play().catch(() => {});
                   }
+                  emitMasterSync(true);
                 }
               }}
               onCanPlay={() => {
                 if (videoRef.current) {
                   audioMixerEngine.registerKaraokeElement(videoRef.current);
                   videoRef.current.volume = getEffectiveVolume();
+                  syncDurationFromVideo();
                   if (playbackStateRef.current === 'PLAYING' && videoRef.current.paused) {
                     videoRef.current.play().catch(() => {});
                   }
@@ -758,19 +979,26 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
               minWidth: '46px',
             }}
           >
-            {formatTimeMMSS(currentTimeMs)}
+            {formatTimeMMSS(safeCurrentMs)}
           </span>
           <input
             type="range"
             min={0}
-            max={durationMs || 100}
-            value={currentTimeMs}
+            max={sliderMaxMs}
+            value={safeCurrentMs}
             disabled={!preparedTrack}
-            onMouseDown={() => setIsSeeking(true)}
-            onChange={(e) => setCurrentTimeMs(Number(e.target.value))}
-            onMouseUp={(e) => {
-              setIsSeeking(false);
-              handleSeek(Number((e.target as HTMLInputElement).value));
+            onPointerDown={(e) => {
+              isSeekingRef.current = true;
+              seekDraftMsRef.current = Number((e.currentTarget as HTMLInputElement).value);
+              setIsSeeking(true);
+            }}
+            onChange={(e) => {
+              const val = Number(e.target.value);
+              seekDraftMsRef.current = val;
+              setCurrentTimeMs(val);
+              if (!isSeekingRef.current) {
+                handleSeek(val);
+              }
             }}
             style={{ flex: 1 }}
           />
@@ -782,8 +1010,9 @@ export const CenterMonitorColumn: React.FC<CenterMonitorColumnProps> = ({
               whiteSpace: 'nowrap',
             }}
           >
-            -{formatTimeMMSS(Math.max(0, durationMs - currentTimeMs))} /{' '}
-            {formatTimeMMSS(durationMs)}
+            {durationMs > 0
+              ? `-${formatTimeMMSS(Math.max(0, durationMs - safeCurrentMs))} / ${formatTimeMMSS(durationMs)}`
+              : '--:-- / --:--'}
           </span>
         </div>
 

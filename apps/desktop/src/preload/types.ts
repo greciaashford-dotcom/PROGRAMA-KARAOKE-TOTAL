@@ -17,6 +17,7 @@ import {
   SingerDTO,
   CreateSingerDTO,
   PlaybackSnapshotDTO,
+  PlaybackStatus,
   PlayerCommandDTO,
   DisplayInfo,
   AssignDisplaysDTO,
@@ -82,6 +83,18 @@ export interface PlayerPrepareResult {
   tempoPercent?: number;
   extension?: string;
   snapshot: PlaybackSnapshotDTO;
+}
+
+export interface MasterSyncPacketDTO {
+  mediaUrl: string | null;
+  mediaAssetId: string | null;
+  playbackState: PlaybackStatus;
+  isPlaying: boolean;
+  currentTimeSec: number;
+  durationSec: number;
+  playbackRate: number;
+  sentAtEpochMs: number;
+  forceSeek?: boolean;
 }
 
 export interface KaraokeAPI {
@@ -155,6 +168,8 @@ export interface KaraokeAPI {
     positionMs: number,
     durationMs?: number,
   ) => Promise<Result<PlaybackSnapshotDTO>>;
+  sendMasterSync: (packet: MasterSyncPacketDTO) => Promise<Result<void>>;
+  requestPublicSync: () => Promise<Result<MasterSyncPacketDTO | null>>;
 
   // Gestión de Pantallas y Monitores
   getMonitors: () => Promise<Result<DisplayInfo[]>>;
@@ -178,6 +193,8 @@ export interface KaraokeAPI {
     callback: (payload: { sessionId: string; items: QueueItemDTO[] }) => void,
   ) => () => void;
   onPlayerStateChanged: (callback: (snapshot: PlaybackSnapshotDTO) => void) => () => void;
+  onMasterSync: (callback: (packet: MasterSyncPacketDTO) => void) => () => void;
+  onPublicSyncRequested: (callback: () => void) => () => void;
   onMonitorsChanged: (callback: (payload: { monitors: DisplayInfo[] }) => void) => () => void;
   onPublicOverlayChanged: (callback: (overlay: PublicOverlayStateDTO) => void) => () => void;
   onSfxUpdated: (callback: (manifest: SfxManifestDTO) => void) => () => void;

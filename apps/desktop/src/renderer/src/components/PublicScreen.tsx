@@ -1,8 +1,28 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { PlaybackSnapshotDTO, PlaybackStatus, QueueItemDTO } from '@karaoke/contracts';
-import { PublicOverlayStateDTO } from '../../../preload/types.js';
+import { MasterSyncPacketDTO, PublicOverlayStateDTO } from '../../../preload/types.js';
 import { cleanDisplayTitle, formatCountdownMMSS } from '../utils/title-cleaner.js';
 import { Disc, Pause, Sparkles } from 'lucide-react';
+
+function canSeekVideoTo(video: HTMLVideoElement, targetSec: number): boolean {
+  if (!Number.isFinite(targetSec) || targetSec < 0) return false;
+  if (video.readyState < 1) return false;
+  if (targetSec <= 0.1) return true;
+
+  const tol = 0.5;
+  const { seekable, buffered } = video;
+  for (let i = 0; i < seekable.length; i += 1) {
+    if (targetSec >= seekable.start(i) - tol && targetSec <= seekable.end(i) + tol) {
+      return true;
+    }
+  }
+  for (let i = 0; i < buffered.length; i += 1) {
+    if (targetSec >= buffered.start(i) - tol && targetSec <= buffered.end(i) + tol) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Pantalla Pública Unificada — Katakana Karaoke (100% Sincronizada con la Pantalla en Miniatura):
@@ -19,6 +39,10 @@ export const PublicScreen: React.FC = () => {
   const positionMsRef = useRef<number>(0);
   const lastSeekSeqRef = useRef<number>(0);
   const initialSyncedUrlRef = useRef<string | null>(null);
+  const latestPacketRef = useRef<MasterSyncPacketDTO | null>(null);
+  const pendingInitialSyncRef = useRef<boolean>(false);
+  const lastHardSeekAtRef = useRef<number>(0);
+  const requestedReadySyncUrlRef = useRef<string | null>(null);
 
   const [currentMediaUrl, setCurrentMediaUrl] = useState<string | null>(null);
   const currentMediaUrlRef = useRef<string | null>(null);
@@ -44,7 +68,7 @@ export const PublicScreen: React.FC = () => {
 
   useEffect(() => {
     overlayRef.current = overlay;
-    if (videoRef.current && overlay.playbackSpeed) {
+    if (videoRef.current && overlay.playbackSpeed && !latestPacketRef.current) {
       videoRef.current.playbackRate = overlay.playbackSpeed;
       (videoRef.current as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
     }
@@ -79,6 +103,136 @@ export const PublicScreen: React.FC = () => {
     setNextQueueItem(pending[0] || null);
   };
 
+  const applyMasterSync = (packet: MasterSyncPacketDTO, opts?: { forceSeek?: boolean }) => {
+    latestPacketRef.current = packet;
+
+    const url =
+      packet.mediaUrl ||
+      (packet.mediaAssetId ? `karaoke-media://asset/${packet.mediaAssetId}` : null);
+
+    const prevState = playbackStateRef.current;
+    playbackStateRef.current = packet.playbackState;
+    if (prevState !== packet.playbackState) {
+      setPlaybackState(packet.playbackState);
+    }
+
+    if (
+      !url ||
+      packet.playbackState === 'STOPPED' ||
+      packet.playbackState === 'IDLE' ||
+      packet.playbackState === 'ENDED'
+    ) {
+      pendingInitialSyncRef.current = false;
+      requestedReadySyncUrlRef.current = null;
+      if (currentMediaUrlRef.current !== null) {
+        currentMediaUrlRef.current = null;
+        initialSyncedUrlRef.current = null;
+        setCurrentMediaUrl(null);
+        setShowIntroBanner(false);
+      }
+      if (videoRef.current) {
+        if (!videoRef.current.paused) {
+          videoRef.current.pause();
+        }
+        try {
+          videoRef.current.currentTime = 0;
+        } catch {
+          // Ignorar si no hay fuente cargada
+        }
+      }
+      return;
+    }
+
+    if (currentMediaUrlRef.current !== url) {
+      currentMediaUrlRef.current = url;
+      initialSyncedUrlRef.current = null;
+      pendingInitialSyncRef.current = true;
+      requestedReadySyncUrlRef.current = null;
+      setCurrentMediaUrl(url);
+      setIsAudioOnlyTrack(false);
+
+      if (introTimeoutRef.current) clearTimeout(introTimeoutRef.current);
+      setShowIntroBanner(true);
+      introTimeoutRef.current = setTimeout(() => {
+        setShowIntroBanner(false);
+      }, 5500);
+    }
+
+    const video = videoRef.current;
+    if (!video) {
+      pendingInitialSyncRef.current = true;
+      return;
+    }
+
+    video.muted = true; // Audio maestro gestionado exclusivamente por la Consola Central
+    (video as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
+
+    if (video.readyState < 1) {
+      pendingInitialSyncRef.current = true;
+      return;
+    }
+
+    const baseRate =
+      Number.isFinite(packet.playbackRate) && packet.playbackRate > 0 ? packet.playbackRate : 1;
+    const rawElapsedSec = packet.isPlaying ? (Date.now() - packet.sentAtEpochMs) / 1000 : 0;
+    const clampedElapsedSec = Math.max(0, Math.min(1.5, rawElapsedSec));
+    const compensatedSec = Math.max(0, packet.currentTimeSec + clampedElapsedSec * baseRate);
+    const targetSec =
+      packet.durationSec > 0 ? Math.min(packet.durationSec, compensatedSec) : compensatedSec;
+
+    positionMsRef.current = Math.round(targetSec * 1000);
+    const driftSec = targetSec - video.currentTime;
+    const absDrift = Math.abs(driftSec);
+    const forceSeek = Boolean(
+      packet.forceSeek || opts?.forceSeek || pendingInitialSyncRef.current,
+    );
+
+    if (!packet.isPlaying) {
+      if (!video.paused) {
+        video.pause();
+      }
+      if (Math.abs(video.playbackRate - baseRate) > 0.005) {
+        video.playbackRate = baseRate;
+      }
+      if ((forceSeek || absDrift > 0.08) && !video.seeking && canSeekVideoTo(video, targetSec)) {
+        video.currentTime = targetSec;
+        lastHardSeekAtRef.current = Date.now();
+        pendingInitialSyncRef.current = false;
+      } else if (absDrift <= 0.08) {
+        pendingInitialSyncRef.current = false;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const canHardSeek = forceSeek || now - lastHardSeekAtRef.current > 1200;
+
+    if (
+      (forceSeek || absDrift > 0.4) &&
+      canHardSeek &&
+      !video.seeking &&
+      canSeekVideoTo(video, targetSec)
+    ) {
+      video.currentTime = targetSec;
+      video.playbackRate = baseRate;
+      lastHardSeekAtRef.current = now;
+      pendingInitialSyncRef.current = false;
+    } else if (absDrift > 0.08 && absDrift <= 0.4) {
+      const nudge = driftSec > 0 ? 1.035 : 0.965;
+      video.playbackRate = Math.max(0.5, Math.min(2.0, baseRate * nudge));
+      pendingInitialSyncRef.current = false;
+    } else if (absDrift <= 0.08) {
+      if (Math.abs(video.playbackRate - baseRate) > 0.005) {
+        video.playbackRate = baseRate;
+      }
+      pendingInitialSyncRef.current = false;
+    }
+
+    if (video.paused) {
+      video.play().catch(() => {});
+    }
+  };
+
   const handleSnapshot = (snapshot: PlaybackSnapshotDTO & { seekSeq?: number }) => {
     const prevState = playbackStateRef.current;
     playbackStateRef.current = snapshot.state;
@@ -96,6 +250,33 @@ export const PublicScreen: React.FC = () => {
     }
 
     if (
+      snapshot.state === 'STOPPED' ||
+      snapshot.state === 'IDLE' ||
+      snapshot.state === 'ENDED'
+    ) {
+      latestPacketRef.current = null;
+      pendingInitialSyncRef.current = false;
+      requestedReadySyncUrlRef.current = null;
+      if (currentMediaUrlRef.current !== null) {
+        currentMediaUrlRef.current = null;
+        initialSyncedUrlRef.current = null;
+        setCurrentMediaUrl(null);
+        setShowIntroBanner(false);
+      }
+      if (videoRef.current) {
+        if (!videoRef.current.paused) {
+          videoRef.current.pause();
+        }
+        try {
+          videoRef.current.currentTime = 0;
+        } catch {
+          // Ignorar
+        }
+      }
+      return;
+    }
+
+    if (
       snapshot.mediaAssetId &&
       (snapshot.state === 'PLAYING' || snapshot.state === 'PAUSED' || snapshot.state === 'READY')
     ) {
@@ -103,6 +284,8 @@ export const PublicScreen: React.FC = () => {
       if (currentMediaUrlRef.current !== url) {
         currentMediaUrlRef.current = url;
         initialSyncedUrlRef.current = null;
+        pendingInitialSyncRef.current = true;
+        requestedReadySyncUrlRef.current = null;
         setCurrentMediaUrl(url);
         setIsAudioOnlyTrack(false);
 
@@ -112,16 +295,13 @@ export const PublicScreen: React.FC = () => {
           setShowIntroBanner(false);
         }, 5500);
       }
-    } else if (
-      snapshot.state === 'STOPPED' ||
-      snapshot.state === 'IDLE' ||
-      snapshot.state === 'ENDED'
-    ) {
-      if (currentMediaUrlRef.current !== null) {
-        currentMediaUrlRef.current = null;
-        initialSyncedUrlRef.current = null;
-        setCurrentMediaUrl(null);
-        setShowIntroBanner(false);
+
+      // Si ya recibimos paquetes Maestro vivos para esta misma pista, dejar que applyMasterSync gobierne el tiempo y playbackRate
+      const hasFreshMaster =
+        latestPacketRef.current !== null &&
+        latestPacketRef.current.mediaAssetId === snapshot.mediaAssetId;
+      if (hasFreshMaster) {
+        return;
       }
     }
 
@@ -133,9 +313,9 @@ export const PublicScreen: React.FC = () => {
       }
 
       if (snapshot.state === 'PLAYING') {
-        // Solo hacer seek si el operador movió explícitamente la barra de progreso (evita saltos de GOP y garantiza 60 FPS fluidos)
-        if (isExplicitSeek) {
-          videoRef.current.currentTime = snapshot.positionMs / 1000;
+        const targetSec = snapshot.positionMs / 1000;
+        if (isExplicitSeek && canSeekVideoTo(videoRef.current, targetSec)) {
+          videoRef.current.currentTime = targetSec;
         }
         if (videoRef.current.paused) {
           videoRef.current.play().catch(() => {});
@@ -144,19 +324,11 @@ export const PublicScreen: React.FC = () => {
         if (!videoRef.current.paused) {
           videoRef.current.pause();
         }
-        const drift = Math.abs(videoRef.current.currentTime * 1000 - snapshot.positionMs);
-        if (isExplicitSeek || drift > 250) {
-          videoRef.current.currentTime = snapshot.positionMs / 1000;
+        const targetSec = snapshot.positionMs / 1000;
+        const drift = Math.abs(videoRef.current.currentTime - targetSec);
+        if ((isExplicitSeek || drift > 0.25) && canSeekVideoTo(videoRef.current, targetSec)) {
+          videoRef.current.currentTime = targetSec;
         }
-      } else if (
-        snapshot.state === 'STOPPED' ||
-        snapshot.state === 'IDLE' ||
-        snapshot.state === 'ENDED'
-      ) {
-        if (!videoRef.current.paused) {
-          videoRef.current.pause();
-        }
-        videoRef.current.currentTime = 0;
       }
     }
   };
@@ -188,15 +360,23 @@ export const PublicScreen: React.FC = () => {
         if (queueRes.success) updateQueueItems(queueRes.data);
       }
 
-      // 3. Hidratar estado de reproducción y posición de vídeo actual
-      const playerRes = await window.karaokeAPI.getPlayerState();
-      if (playerRes.success && playerRes.data) {
-        handleSnapshot(playerRes.data);
+      // 3. Solicitar sincronización exacta Maestro -> Esclavo y respaldo por snapshot
+      const syncRes = await window.karaokeAPI.requestPublicSync();
+      if (syncRes.success && syncRes.data) {
+        applyMasterSync(syncRes.data, { forceSeek: true });
+      } else {
+        const playerRes = await window.karaokeAPI.getPlayerState();
+        if (playerRes.success && playerRes.data) {
+          handleSnapshot(playerRes.data);
+        }
       }
     };
 
     init();
 
+    const unsubMasterSync = window.karaokeAPI.onMasterSync((packet) => {
+      applyMasterSync(packet);
+    });
     const unsubPlayer = window.karaokeAPI.onPlayerStateChanged(handleSnapshot);
     const unsubQueue = window.karaokeAPI.onQueueUpdated((payload) => {
       if (payload && Array.isArray(payload.items)) {
@@ -209,6 +389,7 @@ export const PublicScreen: React.FC = () => {
     });
 
     return () => {
+      unsubMasterSync();
       unsubPlayer();
       unsubQueue();
       unsubOverlay();
@@ -216,10 +397,19 @@ export const PublicScreen: React.FC = () => {
     };
   }, []);
 
+  const handleLoadedMetadata = () => {
+    if (!videoRef.current) return;
+    videoRef.current.muted = true;
+    (videoRef.current as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
+
+    if (latestPacketRef.current) {
+      applyMasterSync(latestPacketRef.current, { forceSeek: true });
+    }
+  };
+
   const handleCanPlay = () => {
     if (!videoRef.current) return;
     videoRef.current.muted = true;
-    videoRef.current.playbackRate = overlayRef.current.playbackSpeed || 1;
     (videoRef.current as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = true;
 
     if (videoRef.current.videoWidth === 0 && videoRef.current.videoHeight === 0) {
@@ -228,19 +418,37 @@ export const PublicScreen: React.FC = () => {
       setIsAudioOnlyTrack(false);
     }
 
-    // Sincronizar posición inicial una única vez si la Pantalla Pública se abrió a mitad de canción
-    if (
+    if (latestPacketRef.current) {
+      applyMasterSync(latestPacketRef.current, { forceSeek: pendingInitialSyncRef.current });
+    } else if (
       initialSyncedUrlRef.current !== currentMediaUrlRef.current &&
       currentMediaUrlRef.current !== null
     ) {
       initialSyncedUrlRef.current = currentMediaUrlRef.current;
-      if (positionMsRef.current > 800) {
-        videoRef.current.currentTime = positionMsRef.current / 1000;
+      const targetSec = positionMsRef.current / 1000;
+      if (targetSec > 0.1 && canSeekVideoTo(videoRef.current, targetSec)) {
+        videoRef.current.currentTime = targetSec;
+      }
+      videoRef.current.playbackRate = overlayRef.current.playbackSpeed || 1;
+      if (playbackStateRef.current === 'PLAYING' && videoRef.current.paused) {
+        videoRef.current.play().catch(() => {});
       }
     }
 
-    if (playbackStateRef.current === 'PLAYING' && videoRef.current.paused) {
-      videoRef.current.play().catch(() => {});
+    // Al estar listo por primera vez el <video> de esta URL, pedir un paquete fresco para absorber latencia de apertura
+    if (
+      currentMediaUrlRef.current !== null &&
+      requestedReadySyncUrlRef.current !== currentMediaUrlRef.current
+    ) {
+      requestedReadySyncUrlRef.current = currentMediaUrlRef.current;
+      window.karaokeAPI
+        ?.requestPublicSync()
+        .then((res) => {
+          if (res.success && res.data) {
+            applyMasterSync(res.data, { forceSeek: true });
+          }
+        })
+        .catch(() => {});
     }
   };
 
@@ -285,6 +493,7 @@ export const PublicScreen: React.FC = () => {
           preload="auto"
           muted
           playsInline
+          onLoadedMetadata={handleLoadedMetadata}
           onCanPlay={handleCanPlay}
           style={{
             width: '100%',

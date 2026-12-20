@@ -18,6 +18,7 @@ import type {
 } from '@karaoke/contracts';
 import type {
   KaraokeAPI,
+  MasterSyncPacketDTO,
   PublicOverlayStateDTO,
   SfxManifestDTO,
   VolumesStoreDTO,
@@ -72,6 +73,8 @@ const IPC_CHANNELS: typeof IpcChannelsType = {
   PLAYER_GET_STATE: 'player:getState',
   PLAYER_REPORT_ENDED: 'player:reportEnded',
   PLAYER_UPDATE_PROGRESS: 'player:updateProgress',
+  PLAYER_MASTER_SYNC: 'player:masterSync',
+  PUBLIC_REQUEST_SYNC: 'public:requestSync',
 
   DISPLAY_GET_MONITORS: 'display:getMonitors',
   DISPLAY_ASSIGN: 'display:assign',
@@ -86,6 +89,8 @@ const IPC_CHANNELS: typeof IpcChannelsType = {
   EVENT_SCAN_PROGRESS: 'event:library:scanProgress',
   EVENT_QUEUE_UPDATED: 'event:queue:updated',
   EVENT_PLAYER_STATE_CHANGED: 'event:player:stateChanged',
+  EVENT_PLAYER_MASTER_SYNC: 'event:player:masterSync',
+  EVENT_PUBLIC_SYNC_REQUESTED: 'event:public:syncRequested',
   EVENT_MONITORS_CHANGED: 'event:display:monitorsChanged',
   EVENT_PUBLIC_OVERLAY_CHANGED: 'event:public:overlayChanged',
   EVENT_SFX_UPDATED: 'event:sfx:updated',
@@ -179,6 +184,10 @@ const api: KaraokeAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.PLAYER_REPORT_ENDED, { queueItemId }),
   updatePlayerProgress: (positionMs: number, durationMs?: number) =>
     ipcRenderer.invoke(IPC_CHANNELS.PLAYER_UPDATE_PROGRESS, { positionMs, durationMs }),
+  sendMasterSync: (packet: MasterSyncPacketDTO) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PLAYER_MASTER_SYNC, packet),
+  requestPublicSync: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.PUBLIC_REQUEST_SYNC),
 
   // Gestión de Pantallas y Monitores
   getMonitors: () =>
@@ -221,6 +230,22 @@ const api: KaraokeAPI = {
     ipcRenderer.on(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.EVENT_PLAYER_STATE_CHANGED, handler);
+    };
+  },
+
+  onMasterSync: (callback: (packet: MasterSyncPacketDTO) => void) => {
+    const handler = (_event: IpcRendererEvent, payload: MasterSyncPacketDTO) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.EVENT_PLAYER_MASTER_SYNC, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.EVENT_PLAYER_MASTER_SYNC, handler);
+    };
+  },
+
+  onPublicSyncRequested: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on(IPC_CHANNELS.EVENT_PUBLIC_SYNC_REQUESTED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.EVENT_PUBLIC_SYNC_REQUESTED, handler);
     };
   },
 

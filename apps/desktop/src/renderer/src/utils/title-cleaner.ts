@@ -1,4 +1,4 @@
-const KNOWN_EXT_RE = /\.(dat|mp4|m4v|mkv|avi|cdg|mp3|m4a|webm|mov|mpg|mpeg|wav|ogg|flac)$/i;
+const KNOWN_EXT_RE = /\.(dat|divx|mp4|m4v|mkv|avi|cdg|mp3|m4a|webm|mov|mpg|mpeg|wav|ogg|flac)$/i;
 
 /**
  * Limpieza inteligente de títulos para Pantalla Pública, Cola y Catálogo:
@@ -53,6 +53,7 @@ export function cleanDisplayArtist(rawArtist?: string | null): string {
 }
 
 export function formatTimeMMSS(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0:00';
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;

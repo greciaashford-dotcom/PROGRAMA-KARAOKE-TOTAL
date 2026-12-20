@@ -383,13 +383,39 @@ function runFfmpegProgressiveTranscode(
 
     child.on('close', (code) => {
       if (code === 0 && fs.existsSync(tmpOutput)) {
-        try {
-          // copyFileSync es 100% seguro en Windows aunque tmpOutput esté abierto en lectura por <video>
-          fs.copyFileSync(tmpOutput, outputMp4);
-          resolve(outputMp4);
-        } catch (copyErr) {
-          reject(copyErr);
-        }
+        const fastTmp = `${outputMp4}.fast.tmp.mp4`;
+        cleanupTmp(fastTmp);
+        const remux = spawn(
+          ffmpegBin,
+          ['-y', '-hide_banner', '-loglevel', 'error', '-i', tmpOutput, '-c', 'copy', '-movflags', '+faststart', fastTmp],
+          { windowsHide: true },
+        );
+
+        const fallbackCopy = () => {
+          cleanupTmp(fastTmp);
+          try {
+            // copyFileSync es 100% seguro en Windows aunque tmpOutput esté abierto en lectura por <video>
+            fs.copyFileSync(tmpOutput, outputMp4);
+            resolve(outputMp4);
+          } catch (copyErr) {
+            reject(copyErr);
+          }
+        };
+
+        remux.on('error', fallbackCopy);
+        remux.on('close', (remuxCode) => {
+          if (remuxCode === 0 && isValidCachedMp4(fastTmp)) {
+            try {
+              fs.copyFileSync(fastTmp, outputMp4);
+              cleanupTmp(fastTmp);
+              resolve(outputMp4);
+              return;
+            } catch {
+              // Fallback a tmpOutput si no se pudo copiar fastTmp
+            }
+          }
+          fallbackCopy();
+        });
       } else {
         reject(new Error(`FFmpeg falló al convertir el archivo (${code}): ${stderr.trim()}`));
       }

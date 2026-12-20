@@ -307,7 +307,20 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
             }
           }}
           onLoadedMetadata={() => {
-            if (audioRef.current && Number.isFinite(audioRef.current.duration)) {
+            if (
+              audioRef.current &&
+              Number.isFinite(audioRef.current.duration) &&
+              audioRef.current.duration > 0
+            ) {
+              setDurationMs(Math.round(audioRef.current.duration * 1000));
+            }
+          }}
+          onDurationChange={() => {
+            if (
+              audioRef.current &&
+              Number.isFinite(audioRef.current.duration) &&
+              audioRef.current.duration > 0
+            ) {
               setDurationMs(Math.round(audioRef.current.duration * 1000));
             }
           }}

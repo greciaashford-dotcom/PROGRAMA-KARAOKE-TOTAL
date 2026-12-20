@@ -52,6 +52,8 @@ export const IPC_CHANNELS = {
   PLAYER_GET_STATE: 'player:getState',
   PLAYER_REPORT_ENDED: 'player:reportEnded',
   PLAYER_UPDATE_PROGRESS: 'player:updateProgress',
+  PLAYER_MASTER_SYNC: 'player:masterSync',
+  PUBLIC_REQUEST_SYNC: 'public:requestSync',
 
   // Pantallas
   DISPLAY_GET_MONITORS: 'display:getMonitors',
@@ -69,6 +71,8 @@ export const IPC_CHANNELS = {
   EVENT_SCAN_PROGRESS: 'event:library:scanProgress',
   EVENT_QUEUE_UPDATED: 'event:queue:updated',
   EVENT_PLAYER_STATE_CHANGED: 'event:player:stateChanged',
+  EVENT_PLAYER_MASTER_SYNC: 'event:player:masterSync',
+  EVENT_PUBLIC_SYNC_REQUESTED: 'event:public:syncRequested',
   EVENT_MONITORS_CHANGED: 'event:display:monitorsChanged',
   EVENT_PUBLIC_OVERLAY_CHANGED: 'event:public:overlayChanged',
   EVENT_SFX_UPDATED: 'event:sfx:updated',
