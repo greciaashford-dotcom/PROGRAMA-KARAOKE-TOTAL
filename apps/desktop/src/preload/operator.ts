@@ -37,6 +37,8 @@ const IPC_CHANNELS: typeof IpcChannelsType = {
   PUBLIC_BROADCAST_OVERLAY: 'public:broadcastOverlay',
 
   LIBRARY_SELECT_FOLDER: 'library:selectFolder',
+  LIBRARY_PICK_FOLDERS: 'library:pickFolders',
+  LIBRARY_ADD_FOLDERS: 'library:addFolders',
   LIBRARY_SELECT_AMBIENT_FOLDER: 'library:selectAmbientFolder',
   LIBRARY_SELECT_AMBIENT_FILES: 'library:selectAmbientFiles',
   LIBRARY_LIST_FOLDERS: 'library:listFolders',
@@ -125,6 +127,9 @@ const api: KaraokeAPI = {
 
   // Biblioteca y Carpetas
   selectFolder: () => ipcRenderer.invoke(IPC_CHANNELS.LIBRARY_SELECT_FOLDER),
+  pickKaraokeFolders: () => ipcRenderer.invoke(IPC_CHANNELS.LIBRARY_PICK_FOLDERS),
+  addKaraokeFolders: (paths: string[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIBRARY_ADD_FOLDERS, { paths }),
   selectAmbientFolder: () => ipcRenderer.invoke(IPC_CHANNELS.LIBRARY_SELECT_AMBIENT_FOLDER),
   selectAmbientFiles: () => ipcRenderer.invoke(IPC_CHANNELS.LIBRARY_SELECT_AMBIENT_FILES),
   listFolders: () => ipcRenderer.invoke(IPC_CHANNELS.LIBRARY_LIST_FOLDERS),

@@ -23,6 +23,26 @@ import {
   AssignDisplaysDTO,
 } from '@karaoke/contracts';
 
+export interface PickedSubfolderDTO {
+  name: string;
+  path: string;
+  hasMedia: boolean;
+}
+
+export interface PickedFoldersResultDTO {
+  cancelled: boolean;
+  selectedPaths: string[];
+  parentPath: string | null;
+  parentName: string | null;
+  subfolders: PickedSubfolderDTO[];
+}
+
+export interface AddFoldersResultDTO {
+  added: MediaFolderDTO[];
+  reactivated: MediaFolderDTO[];
+  skippedDuplicates: number;
+}
+
 export interface PaginatedResult<T> {
   items: T[];
   total: number;
@@ -123,6 +143,8 @@ export interface KaraokeAPI {
 
   // Biblioteca y Carpetas
   selectFolder: () => Promise<Result<MediaFolderDTO | null>>;
+  pickKaraokeFolders: () => Promise<Result<PickedFoldersResultDTO>>;
+  addKaraokeFolders: (paths: string[]) => Promise<Result<AddFoldersResultDTO>>;
   selectAmbientFolder: () => Promise<Result<MediaFolderDTO | null>>;
   selectAmbientFiles: () => Promise<Result<{ addedCount: number; folderId?: string }>>;
   listFolders: () => Promise<Result<MediaFolderDTO[]>>;

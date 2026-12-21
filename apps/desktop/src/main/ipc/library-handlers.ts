@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import {
+  MediaFolderDTO,
   IPC_CHANNELS,
   CatalogQuerySchema,
   UpdateSongSchema,
@@ -13,6 +14,7 @@ import {
 } from '@karaoke/contracts';
 import { MediaRepository, BatchItemInput } from '@karaoke/database';
 import {
+  ALLOWED_MEDIA_EXTENSIONS,
   scanAuthorizedFolder,
   MediaFolderWatcher,
   assertSafePath,
@@ -31,6 +33,91 @@ const FolderIdSchema = z.object({
 const MediaAssetIdSchema = z.object({
   mediaAssetId: z.string().uuid(),
 });
+
+const AddFoldersSchema = z.object({
+  paths: z.array(z.string().min(1)).min(1),
+});
+
+const SYSTEM_FOLDER_NAMES = new Set([
+  'system volume information',
+  '$recycle.bin',
+  'recycler',
+  'config.msi',
+  'recovery',
+  'msocache',
+  'windows',
+  'program files',
+  'program files (x86)',
+]);
+
+function isHiddenOrSystemFolder(name: string): boolean {
+  const lower = name.toLowerCase();
+  return name.startsWith('.') || name.startsWith('$') || SYSTEM_FOLDER_NAMES.has(lower);
+}
+
+async function directoryHasAllowedMedia(
+  dirPath: string,
+  maxDepth = 4,
+  maxEntriesVisited = 1500,
+): Promise<boolean> {
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: dirPath, depth: 0 }];
+  let visited = 0;
+
+  while (stack.length > 0 && visited < maxEntriesVisited) {
+    const current = stack.pop();
+    if (!current) break;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > maxEntriesVisited) break;
+      if (isHiddenOrSystemFolder(entry.name)) continue;
+
+      if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+          return true;
+        }
+      } else if (entry.isDirectory() && current.depth < maxDepth) {
+        stack.push({ dir: path.join(current.dir, entry.name), depth: current.depth + 1 });
+      }
+    }
+  }
+
+  return false;
+}
+
+async function listFirstLevelSubfolders(
+  parentPath: string,
+): Promise<Array<{ name: string; path: string; hasMedia: boolean }>> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(parentPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const candidates = entries
+    .filter((entry) => entry.isDirectory() && !isHiddenOrSystemFolder(entry.name))
+    .map((entry) => ({
+      name: entry.name,
+      path: path.join(parentPath, entry.name),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true, sensitivity: 'base' }));
+
+  const results: Array<{ name: string; path: string; hasMedia: boolean }> = [];
+  for (const sub of candidates) {
+    const hasMedia = await directoryHasAllowedMedia(sub.path);
+    results.push({ name: sub.name, path: sub.path, hasMedia });
+  }
+  return results;
+}
 
 async function collectMp3FilesRecursive(dir: string, acc: string[] = []): Promise<string[]> {
   let entries: fs.Dirent[];
@@ -109,6 +196,146 @@ async function indexAmbientMp3DirectoryImmediate(
   return batchInputs.length;
 }
 
+interface QueuedScanJob {
+  mediaRepo: MediaRepository;
+  folderId: string;
+  sendScanProgress: (progress: unknown) => void;
+  activeScans: Map<string, AbortController>;
+}
+
+const globalActiveScans = new Map<string, AbortController>();
+const pendingScanQueue: QueuedScanJob[] = [];
+let currentScanFolderId: string | null = null;
+let isScanQueueRunning = false;
+
+function removeFromScanQueue(folderId: string): boolean {
+  let removedFromPending = false;
+  for (let i = pendingScanQueue.length - 1; i >= 0; i -= 1) {
+    if (pendingScanQueue[i]?.folderId === folderId) {
+      pendingScanQueue.splice(i, 1);
+      removedFromPending = true;
+    }
+  }
+  const controller = globalActiveScans.get(folderId);
+  if (controller) {
+    controller.abort();
+    return true;
+  }
+  return removedFromPending;
+}
+
+async function runSingleQueuedKaraokeScan(job: QueuedScanJob): Promise<void> {
+  const { mediaRepo, folderId, sendScanProgress, activeScans } = job;
+  const folder = mediaRepo.getFolderById(folderId);
+  if (!folder || !folder.enabled || !fs.existsSync(folder.absolutePath)) {
+    return;
+  }
+
+  const abortController = new AbortController();
+  currentScanFolderId = folderId;
+  globalActiveScans.set(folderId, abortController);
+  activeScans.set(folderId, abortController);
+
+  const startTime = new Date().toISOString();
+  mediaRepo.updateFolderScanStatus(folderId, 'SCANNING', startTime, null);
+  const knownAssets = mediaRepo.getExistingAssetsMapForFolder(folderId);
+
+  try {
+    const { items, seenRelativePaths, cancelled } = await scanAuthorizedFolder(
+      folderId,
+      folder.absolutePath,
+      (progress) => {
+        if (progress.status !== 'COMPLETED') {
+          sendScanProgress(progress);
+        }
+      },
+      abortController.signal,
+      undefined,
+      knownAssets,
+    );
+
+    const endTime = new Date().toISOString();
+    if (cancelled) {
+      mediaRepo.updateFolderScanStatus(folderId, 'CANCELLED', startTime, endTime);
+      sendScanProgress({
+        folderId,
+        discovered: seenRelativePaths.size,
+        processed: items.length,
+        errors: 0,
+        status: 'CANCELLED',
+      });
+    } else {
+      if (items.length > 0) {
+        const batchInputs = items.map((i) => ({
+          relativePath: i.relativePath,
+          filename: i.filename,
+          extension: i.extension,
+          sizeBytes: i.sizeBytes,
+          modifiedAt: i.modifiedAt,
+          fingerprint: i.fingerprint,
+          durationMs: i.technical.durationMs,
+          container: i.technical.container,
+          videoCodec: i.technical.videoCodec,
+          audioCodec: i.technical.audioCodec,
+          width: i.technical.width,
+          height: i.technical.height,
+          audioChannels: i.technical.audioChannels,
+          status: i.technical.status,
+          title: i.title,
+          artist: i.artist,
+          searchTextNormalized: i.searchTextNormalized,
+        }));
+
+        mediaRepo.syncScannedBatch(folderId, batchInputs);
+      }
+
+      mediaRepo.reconcileMissingAssets(folderId, seenPathsFromSet(seenRelativePaths));
+      mediaRepo.updateFolderScanStatus(folderId, 'COMPLETED', startTime, endTime);
+
+      sendScanProgress({
+        folderId,
+        discovered: seenRelativePaths.size,
+        processed: seenRelativePaths.size,
+        errors: 0,
+        status: 'COMPLETED',
+      });
+    }
+  } catch (scanErr) {
+    console.error(`Fallo en escaneo de carpeta ${folderId}:`, scanErr);
+    // Si la carpeta fue quitada mientras se escaneaba, ignorar actualización
+    if (mediaRepo.getFolderById(folderId)) {
+      mediaRepo.updateFolderScanStatus(folderId, 'FAILED', startTime, new Date().toISOString());
+    }
+    sendScanProgress({
+      folderId,
+      discovered: 0,
+      processed: 0,
+      errors: 1,
+      status: 'FAILED',
+    });
+  } finally {
+    globalActiveScans.delete(folderId);
+    activeScans.delete(folderId);
+    if (currentScanFolderId === folderId) {
+      currentScanFolderId = null;
+    }
+  }
+}
+
+async function drainScanQueue(): Promise<void> {
+  if (isScanQueueRunning) return;
+  isScanQueueRunning = true;
+  try {
+    while (pendingScanQueue.length > 0) {
+      const nextJob = pendingScanQueue.shift();
+      if (!nextJob) continue;
+      await runSingleQueuedKaraokeScan(nextJob);
+    }
+  } finally {
+    isScanQueueRunning = false;
+  }
+}
+
 export function syncFolderIncremental(
   mediaRepo: MediaRepository,
   folderId: string,
@@ -134,91 +361,23 @@ export function syncFolderIncremental(
     return true;
   }
 
-  if (activeScans.has(folderId)) {
-    activeScans.get(folderId)?.abort();
+  // Evitar duplicar una carpeta que ya se está escaneando o esperando en cola
+  if (
+    currentScanFolderId === folderId ||
+    pendingScanQueue.some((j) => j.folderId === folderId)
+  ) {
+    return true;
   }
 
-  const abortController = new AbortController();
-  activeScans.set(folderId, abortController);
-
-  const startTime = new Date().toISOString();
-  mediaRepo.updateFolderScanStatus(folderId, 'SCANNING', startTime, null);
-  const knownAssets = mediaRepo.getExistingAssetsMapForFolder(folderId);
-
-  scanAuthorizedFolder(
+  pendingScanQueue.push({
+    mediaRepo,
     folderId,
-    folder.absolutePath,
-    (progress) => {
-      if (progress.status !== 'COMPLETED') {
-        sendScanProgress(progress);
-      }
-    },
-    abortController.signal,
-    undefined,
-    knownAssets,
-  )
-    .then(({ items, seenRelativePaths, cancelled }) => {
-      activeScans.delete(folderId);
-      const endTime = new Date().toISOString();
-
-      if (cancelled) {
-        mediaRepo.updateFolderScanStatus(folderId, 'CANCELLED', startTime, endTime);
-        sendScanProgress({
-          folderId,
-          discovered: seenRelativePaths.size,
-          processed: items.length,
-          errors: 0,
-          status: 'CANCELLED',
-        });
-      } else {
-        if (items.length > 0) {
-          const batchInputs = items.map((i) => ({
-            relativePath: i.relativePath,
-            filename: i.filename,
-            extension: i.extension,
-            sizeBytes: i.sizeBytes,
-            modifiedAt: i.modifiedAt,
-            fingerprint: i.fingerprint,
-            durationMs: i.technical.durationMs,
-            container: i.technical.container,
-            videoCodec: i.technical.videoCodec,
-            audioCodec: i.technical.audioCodec,
-            width: i.technical.width,
-            height: i.technical.height,
-            audioChannels: i.technical.audioChannels,
-            status: i.technical.status,
-            title: i.title,
-            artist: i.artist,
-            searchTextNormalized: i.searchTextNormalized,
-          }));
-
-          mediaRepo.syncScannedBatch(folderId, batchInputs);
-        }
-
-        mediaRepo.reconcileMissingAssets(folderId, seenPathsFromSet(seenRelativePaths));
-        mediaRepo.updateFolderScanStatus(folderId, 'COMPLETED', startTime, endTime);
-
-        sendScanProgress({
-          folderId,
-          discovered: seenRelativePaths.size,
-          processed: seenRelativePaths.size,
-          errors: 0,
-          status: 'COMPLETED',
-        });
-      }
-    })
-    .catch((scanErr) => {
-      activeScans.delete(folderId);
-      console.error(`Fallo en escaneo de carpeta ${folderId}:`, scanErr);
-      mediaRepo.updateFolderScanStatus(folderId, 'FAILED', startTime, new Date().toISOString());
-      sendScanProgress({
-        folderId,
-        discovered: 0,
-        processed: 0,
-        errors: 1,
-        status: 'FAILED',
-      });
-    });
+    sendScanProgress,
+    activeScans,
+  });
+  drainScanQueue().catch((err) => {
+    console.error('Error drenando cola secuencial de escaneo:', err);
+  });
 
   return true;
 }
@@ -226,8 +385,6 @@ export function syncFolderIncremental(
 function seenPathsFromSet(set: Set<string>): Set<string> {
   return set;
 }
-
-const globalActiveScans = new Map<string, AbortController>();
 
 export function registerLibraryHandlers(
   mediaRepo: MediaRepository,
@@ -298,6 +455,145 @@ export function registerLibraryHandlers(
     } catch (error) {
       console.error('Error seleccionando carpeta:', error);
       return err(ErrorCode.SCANNER_ERROR, 'No se pudo autorizar la carpeta seleccionada.');
+    }
+  });
+
+  // 1a-multi. Selector nativo de una o varias carpetas de Karaoke (con inspección de subcarpetas de 1er nivel)
+  ipcMain.handle(IPC_CHANNELS.LIBRARY_PICK_FOLDERS, async () => {
+    try {
+      const win = getWindow();
+      const dialogOptions: Electron.OpenDialogOptions = {
+        title: 'Seleccionar una o varias Carpetas de Karaoke',
+        properties: ['openDirectory', 'multiSelections'],
+      };
+
+      const dialogResult = win
+        ? await dialog.showOpenDialog(win, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+
+      if (dialogResult.canceled || dialogResult.filePaths.length === 0) {
+        return ok({
+          cancelled: true,
+          selectedPaths: [],
+          parentPath: null,
+          parentName: null,
+          subfolders: [],
+        });
+      }
+
+      const seen = new Set<string>();
+      const selectedPaths: string[] = [];
+      for (const rawPath of dialogResult.filePaths) {
+        const resolved = path.resolve(rawPath);
+        const key = resolved.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          selectedPaths.push(resolved);
+        }
+      }
+
+      if (selectedPaths.length === 1) {
+        const parentPath = selectedPaths[0]!;
+        const subfolders = await listFirstLevelSubfolders(parentPath);
+        return ok({
+          cancelled: false,
+          selectedPaths,
+          parentPath,
+          parentName: path.basename(parentPath) || parentPath,
+          subfolders,
+        });
+      }
+
+      return ok({
+        cancelled: false,
+        selectedPaths,
+        parentPath: null,
+        parentName: null,
+        subfolders: [],
+      });
+    } catch (error) {
+      console.error('Error abriendo selector múltiple de carpetas:', error);
+      return err(ErrorCode.SCANNER_ERROR, 'No se pudo abrir el selector de carpetas.');
+    }
+  });
+
+  // 1a-batch. Registrar múltiples carpetas de Karaoke evitando duplicados y encolar escaneo secuencial
+  ipcMain.handle(IPC_CHANNELS.LIBRARY_ADD_FOLDERS, async (_event, rawPayload: unknown) => {
+    try {
+      const parseResult = AddFoldersSchema.safeParse(rawPayload);
+      if (!parseResult.success) {
+        return err(ErrorCode.VALIDATION_ERROR, 'Lista de carpetas inválida.');
+      }
+
+      const existingMap = new Map<string, MediaFolderDTO>();
+      for (const f of mediaRepo.listFolders()) {
+        if (f.category === 'KARAOKE') {
+          const full = mediaRepo.getFolderById(f.id);
+          if (full?.absolutePath) {
+            existingMap.set(path.resolve(full.absolutePath).toLowerCase(), f);
+          }
+        }
+      }
+
+      const added: MediaFolderDTO[] = [];
+      const reactivated: MediaFolderDTO[] = [];
+      let skippedDuplicates = 0;
+      const seenInBatch = new Set<string>();
+
+      for (const rawPath of parseResult.data.paths) {
+        const resolved = path.resolve(rawPath);
+        const key = resolved.toLowerCase();
+        if (seenInBatch.has(key)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        seenInBatch.add(key);
+
+        try {
+          if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+            continue;
+          }
+        } catch {
+          continue;
+        }
+
+        const existing = existingMap.get(key);
+        if (existing) {
+          if (!existing.enabled) {
+            const updated = mediaRepo.toggleFolder(existing.id, true);
+            const target = updated ?? { ...existing, enabled: true };
+            watcher.watchFolder(target.id, resolved, (event) => {
+              if (!activeScans.has(event.folderId)) {
+                triggerFolderScan(event.folderId);
+              }
+            });
+            reactivated.push(target);
+          } else {
+            skippedDuplicates += 1;
+          }
+          continue;
+        }
+
+        const displayName = path.basename(resolved) || resolved;
+        const folder = mediaRepo.addFolder(resolved, displayName, 'KARAOKE');
+        existingMap.set(key, folder);
+        watcher.watchFolder(folder.id, resolved, (event) => {
+          if (!activeScans.has(event.folderId)) {
+            triggerFolderScan(event.folderId);
+          }
+        });
+        added.push(folder);
+      }
+
+      // Encolar escaneo secuencial ordenado (una carpeta tras otra)
+      for (const folder of [...added, ...reactivated]) {
+        triggerFolderScan(folder.id);
+      }
+
+      return ok({ added, reactivated, skippedDuplicates });
+    } catch (error) {
+      console.error('Error registrando múltiples carpetas de Karaoke:', error);
+      return err(ErrorCode.SCANNER_ERROR, 'No se pudieron registrar las carpetas seleccionadas.');
     }
   });
 
@@ -484,10 +780,8 @@ export function registerLibraryHandlers(
       }
 
       const { folderId } = parseResult.data;
-      if (activeScans.has(folderId)) {
-        activeScans.get(folderId)?.abort();
-        activeScans.delete(folderId);
-      }
+      removeFromScanQueue(folderId);
+      activeScans.delete(folderId);
       watcher.unwatchFolder(folderId);
       mediaRepo.removeFolder(folderId);
 
@@ -584,12 +878,8 @@ export function registerLibraryHandlers(
       }
 
       const { folderId } = parseResult.data;
-      const controller = activeScans.get(folderId);
-      if (controller) {
-        controller.abort();
-        activeScans.delete(folderId);
-      }
-
+      removeFromScanQueue(folderId);
+      activeScans.delete(folderId);
       mediaRepo.updateFolderScanStatus(folderId, 'CANCELLED');
       return ok(undefined);
     } catch (error) {

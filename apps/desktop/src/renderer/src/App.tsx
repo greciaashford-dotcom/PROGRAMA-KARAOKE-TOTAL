@@ -78,6 +78,8 @@ export const App: React.FC = () => {
   // Señales de coordinación secuencial (MP3 <-> Karaoke)
   const [ambientForceStopSignal, setAmbientForceStopSignal] = useState<number>(0);
   const [ambientAutoStartSignal, setAmbientAutoStartSignal] = useState<number>(0);
+  const [ambientAdvanceAfterKaraokeSignal, setAmbientAdvanceAfterKaraokeSignal] =
+    useState<number>(0);
   const [karaokeStopSignal, setKaraokeStopSignal] = useState<number>(0);
   const [isApplauseActive, setIsApplauseActive] = useState<boolean>(false);
   const [isAnyEffectActive, setIsAnyEffectActive] = useState<boolean>(false);
@@ -660,10 +662,10 @@ export const App: React.FC = () => {
       showNotice(`👏 ¡Aplausos para ${finishedSinger} — ${finishedTitle}!`);
 
       sfxManager.play('applause', () => {
-        // 3) Cuando finaliza el aplauso, activar música de ambiente de forma estrictamente secuencial (sin crossfade)
+        // 3) Cuando finaliza el aplauso, avanzar a una canción MP3 diferente (sin crossfade)
         setIsApplauseActive(false);
         setIsAnyEffectActive(false);
-        setAmbientAutoStartSignal((n) => n + 1);
+        setAmbientAdvanceAfterKaraokeSignal((n) => n + 1);
 
         const nextFromQueue = getNextPendingQueueItem(queueRef.current, finishedTrack.queueItemId);
         if (nextFromQueue && autoKaraokeEnabledRef.current) {
@@ -817,6 +819,7 @@ export const App: React.FC = () => {
   // Parada manual por el administrador
   const handleStopKaraoke = useCallback(async () => {
     if (!window.karaokeAPI) return;
+    const hadActiveKaraoke = Boolean(preparedTrackRef.current);
     clearCountdownTimer();
     sfxManager.stopAll(400);
     setIsApplauseActive(false);
@@ -838,7 +841,11 @@ export const App: React.FC = () => {
         singerName: null,
         songTitle: null,
       });
-      setAmbientAutoStartSignal((n) => n + 1);
+      if (hadActiveKaraoke) {
+        setAmbientAdvanceAfterKaraokeSignal((n) => n + 1);
+      } else {
+        setAmbientAutoStartSignal((n) => n + 1);
+      }
       await refreshQueue(currentSessionRef.current.id);
     } else {
       broadcastOverlayState({ mode: 'IDLE', countdownSec: null });
@@ -1215,7 +1222,7 @@ export const App: React.FC = () => {
         songTitle: null,
       });
       await window.karaokeAPI.sendPlayerCommand({ command: 'STOP' });
-      setAmbientAutoStartSignal((n) => n + 1);
+      setAmbientAdvanceAfterKaraokeSignal((n) => n + 1);
     }
     const res = await window.karaokeAPI.transitionQueue({
       queueItemId: item.id,
@@ -1240,13 +1247,35 @@ export const App: React.FC = () => {
   };
 
   // Gestión de carpetas y ajustes
+  const handleAddFolderPaths = async (paths: string[]) => {
+    if (!window.karaokeAPI || paths.length === 0) return;
+    const res = await window.karaokeAPI.addKaraokeFolders(paths);
+    if (!res.success) {
+      showNotice(res.error.message, 'error');
+      return;
+    }
+
+    const { added, reactivated, skippedDuplicates } = res.data;
+    const totalActive = added.length + reactivated.length;
+    await refreshFolders();
+
+    const parts: string[] = [];
+    if (added.length > 0) parts.push(`${added.length} carpeta(s) agregada(s)`);
+    if (reactivated.length > 0) parts.push(`${reactivated.length} reactivada(s)`);
+    if (skippedDuplicates > 0) parts.push(`${skippedDuplicates} ya existente(s) omitida(s)`);
+
+    if (totalActive > 0) {
+      showNotice(`${parts.join(' • ')}. Escaneando en orden...`);
+    } else {
+      showNotice(parts.join(' • ') || 'No se añadieron nuevas carpetas.');
+    }
+  };
+
   const handleSelectFolder = async () => {
     if (!window.karaokeAPI) return;
-    const res = await window.karaokeAPI.selectFolder();
-    if (res.success && res.data) {
-      showNotice(`Carpeta "${res.data.displayName}" agregada. Indexando...`);
-      await refreshFolders();
-      await window.karaokeAPI.scanFolder(res.data.id);
+    const pickRes = await window.karaokeAPI.pickKaraokeFolders();
+    if (pickRes.success && !pickRes.data.cancelled && pickRes.data.selectedPaths.length > 0) {
+      await handleAddFolderPaths(pickRes.data.selectedPaths);
     }
   };
 
@@ -1477,6 +1506,7 @@ export const App: React.FC = () => {
           blockedByKaraokeOrEffects={isAudioBlockedForAmbient}
           forceStopSignal={ambientForceStopSignal}
           autoStartSignal={ambientAutoStartSignal}
+          advanceAfterKaraokeSignal={ambientAdvanceAfterKaraokeSignal}
           ambientVolume={ambientVolume}
           masterVolume={masterVolume}
           ambientMuted={ambientMuted}
@@ -1660,6 +1690,7 @@ export const App: React.FC = () => {
         folders={folders}
         onClose={() => setIsFolderManagerOpen(false)}
         onSelectFolder={handleSelectFolder}
+        onAddFolderPaths={handleAddFolderPaths}
         onScanFolder={async (folderId) => {
           await window.karaokeAPI?.scanFolder(folderId);
           showNotice('Reescaneando carpeta...');

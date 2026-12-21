@@ -13,6 +13,8 @@ export const IPC_CHANNELS = {
 
   // Biblioteca y Carpetas
   LIBRARY_SELECT_FOLDER: 'library:selectFolder',
+  LIBRARY_PICK_FOLDERS: 'library:pickFolders',
+  LIBRARY_ADD_FOLDERS: 'library:addFolders',
   LIBRARY_SELECT_AMBIENT_FOLDER: 'library:selectAmbientFolder',
   LIBRARY_SELECT_AMBIENT_FILES: 'library:selectAmbientFiles',
   LIBRARY_LIST_FOLDERS: 'library:listFolders',

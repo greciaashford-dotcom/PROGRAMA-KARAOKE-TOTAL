@@ -25,6 +25,8 @@ export interface AmbientColumnProps {
   forceStopSignal: number;
   /** Señal imperativa para arrancar música ambiental (por ejemplo tras finalizar Aplausos en Auto Karaoke) */
   autoStartSignal: number;
+  /** Señal exclusiva al volver de un karaoke (fin natural, Stop manual o turno quitado) para avanzar a otra pista MP3 */
+  advanceAfterKaraokeSignal?: number;
   ambientVolume: number;
   masterVolume: number;
   ambientMuted: boolean;
@@ -41,6 +43,7 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
   blockedByKaraokeOrEffects,
   forceStopSignal,
   autoStartSignal,
+  advanceAfterKaraokeSignal = 0,
   ambientVolume,
   masterVolume,
   ambientMuted,
@@ -53,6 +56,12 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
   onAutoIntervalChange,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const tracksRef = useRef<SongDTO[]>([]);
+  const currentIndexRef = useRef<number>(0);
+  const isShuffleRef = useRef<boolean>(false);
+  const blockedRef = useRef<boolean>(blockedByKaraokeOrEffects);
+  const lastTrackIdBeforeKaraokeRef = useRef<string | null>(null);
+  const restartFromZeroRef = useRef<boolean>(false);
   const [tracks, setTracks] = useState<SongDTO[]>([]);
   const [currentIndex, setCurrentIndex] = useState<number>(0);
 
@@ -123,6 +132,28 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
     return Math.max(0, Math.min(1, (ambientVolume / 100) * (masterVolume / 100)));
   }, [ambientMuted, masterMuted, ambientVolume, masterVolume]);
 
+  const getEffectiveVolumeRef = useRef<() => number>(getEffectiveVolume);
+
+  useEffect(() => {
+    tracksRef.current = tracks;
+  }, [tracks]);
+
+  useEffect(() => {
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex]);
+
+  useEffect(() => {
+    isShuffleRef.current = isShuffle;
+  }, [isShuffle]);
+
+  useEffect(() => {
+    blockedRef.current = blockedByKaraokeOrEffects;
+  }, [blockedByKaraokeOrEffects]);
+
+  useEffect(() => {
+    getEffectiveVolumeRef.current = getEffectiveVolume;
+  }, [getEffectiveVolume]);
+
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.volume = getEffectiveVolume();
@@ -142,6 +173,10 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
   // Parada inmediata (Emergencia o inicio de Karaoke -> Audio estrictamente secuencial, SIN solapamiento)
   useEffect(() => {
     if (forceStopSignal > 0) {
+      const current = tracksRef.current[currentIndexRef.current] || tracksRef.current[0] || null;
+      if (current) {
+        lastTrackIdBeforeKaraokeRef.current = current.mediaAssetId;
+      }
       setWantsToPlay(false);
       setIsPlaying(false);
       if (audioRef.current) {
@@ -152,12 +187,76 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
     }
   }, [forceStopSignal]);
 
-  // Inicio automático al iniciar sesión, durante el conteo regresivo o al terminar un karaoke
+  // Inicio automático al iniciar sesión o durante el conteo regresivo (no cambia la pista)
   useEffect(() => {
     if (autoStartSignal > 0) {
       setWantsToPlay(true);
     }
   }, [autoStartSignal]);
+
+  // Cambio automático a una pista MP3 distinta al regresar de un karaoke (fin natural, Stop manual o turno quitado)
+  useEffect(() => {
+    if (!advanceAfterKaraokeSignal || advanceAfterKaraokeSignal <= 0) return;
+
+    const list = tracksRef.current;
+    if (list.length === 0) return;
+
+    if (list.length === 1) {
+      const onlyTrack = list[0]!;
+      lastTrackIdBeforeKaraokeRef.current = onlyTrack.mediaAssetId;
+      currentIndexRef.current = 0;
+      restartFromZeroRef.current = true;
+      setCurrentIndex(0);
+      setCurrentTimeMs(0);
+      setWantsToPlay(true);
+      if (audioRef.current) {
+        try {
+          audioRef.current.currentTime = 0;
+        } catch {
+          // Ignorar si aún no cargó metadata
+        }
+        audioRef.current.volume = getEffectiveVolumeRef.current();
+        if (!blockedRef.current && audioRef.current.paused) {
+          audioRef.current
+            .play()
+            .then(() => setIsPlaying(true))
+            .catch(() => setIsPlaying(false));
+        }
+      }
+      return;
+    }
+
+    const prevId =
+      lastTrackIdBeforeKaraokeRef.current ?? list[currentIndexRef.current]?.mediaAssetId ?? null;
+
+    let nextIdx: number;
+    if (isShuffleRef.current) {
+      const candidateIndices = list
+        .map((track, idx) => (track.mediaAssetId !== prevId ? idx : -1))
+        .filter((idx) => idx >= 0);
+      if (candidateIndices.length > 0) {
+        const pick = Math.floor(Math.random() * candidateIndices.length);
+        nextIdx = candidateIndices[pick]!;
+      } else {
+        nextIdx = (currentIndexRef.current + 1) % list.length;
+      }
+    } else {
+      nextIdx = (currentIndexRef.current + 1) % list.length;
+      if (list[nextIdx]?.mediaAssetId === prevId) {
+        nextIdx = (nextIdx + 1) % list.length;
+      }
+    }
+
+    const nextTrack = list[nextIdx];
+    if (nextTrack) {
+      lastTrackIdBeforeKaraokeRef.current = nextTrack.mediaAssetId;
+    }
+    currentIndexRef.current = nextIdx;
+    restartFromZeroRef.current = true;
+    setCurrentIndex(nextIdx);
+    setCurrentTimeMs(0);
+    setWantsToPlay(true);
+  }, [advanceAfterKaraokeSignal]);
 
   // Control estricto secuencial: si suena Karaoke o Aplausos, el MP3 se detiene de golpe
   useEffect(() => {
@@ -175,10 +274,22 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
     if (wantsToPlay && currentTrack) {
       audioMixerEngine.registerAmbientElement(audio);
       audio.volume = getEffectiveVolume();
+      if (restartFromZeroRef.current && audio.readyState >= 1) {
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Ignorar si no es buscable aún
+        }
+        setCurrentTimeMs(0);
+        restartFromZeroRef.current = false;
+      }
       if (audio.paused) {
         audio
           .play()
-          .then(() => setIsPlaying(true))
+          .then(() => {
+            lastTrackIdBeforeKaraokeRef.current = currentTrack.mediaAssetId;
+            setIsPlaying(true);
+          })
           .catch(() => setIsPlaying(false));
       }
     } else {
@@ -324,14 +435,33 @@ export const AmbientColumn: React.FC<AmbientColumnProps> = ({
               setDurationMs(Math.round(audioRef.current.duration * 1000));
             }
           }}
+          onPlay={() => {
+            if (currentTrack) {
+              lastTrackIdBeforeKaraokeRef.current = currentTrack.mediaAssetId;
+            }
+          }}
           onCanPlay={() => {
             if (audioRef.current) {
               audioMixerEngine.registerAmbientElement(audioRef.current);
               audioRef.current.volume = getEffectiveVolume();
+              if (restartFromZeroRef.current) {
+                try {
+                  audioRef.current.currentTime = 0;
+                } catch {
+                  // Ignorar si no es buscable aún
+                }
+                setCurrentTimeMs(0);
+                restartFromZeroRef.current = false;
+              }
               if (wantsToPlay && !blockedByKaraokeOrEffects && audioRef.current.paused) {
                 audioRef.current
                   .play()
-                  .then(() => setIsPlaying(true))
+                  .then(() => {
+                    if (currentTrack) {
+                      lastTrackIdBeforeKaraokeRef.current = currentTrack.mediaAssetId;
+                    }
+                    setIsPlaying(true);
+                  })
                   .catch(() => {});
               }
             }
